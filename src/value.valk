@@ -55,6 +55,14 @@ use valk.json
     + static fn of_blob(data: String ("")) SELF {
         return SELF { type: TYPE.blob, text: data }
     }
+    /// Returns a blob value copied from a byte slice.
+    + static fn of_blob_bytes(data: local &[u8]) SELF {
+        return SELF { type: TYPE.blob, text: data.to_string() }
+    }
+    /// Returns a list value for `IN (:ids)` expansion.
+    + static fn of_list(items: Array[Value]) SELF {
+        return SELF { type: TYPE.list, items: items }
+    }
 
     /// Returns whether the value is NULL.
     + fn is_null() bool {
@@ -64,9 +72,30 @@ use valk.json
     + fn is_bool() bool {
         return this.type == TYPE.bool
     }
+    /// Returns whether the value is an integer.
+    + fn is_int() bool {
+        return this.type == TYPE.int
+    }
+    /// Returns whether the value is a floating point number.
+    + fn is_float() bool {
+        return this.type == TYPE.float
+    }
+    /// Returns whether the value is text.
+    + fn is_text() bool {
+        return this.type == TYPE.text
+    }
     /// Returns whether the value is a blob.
     + fn is_blob() bool {
         return this.type == TYPE.blob
+    }
+    /// Returns whether the value is a list.
+    + fn is_list() bool {
+        return this.type == TYPE.list
+    }
+
+    /// Returns whether two values have the same type and content.
+    + fn equals(other: Value) bool $eq {
+        return value_equals(this, other, 0)
     }
 
     /// Returns the value as text; numbers are formatted and NULL becomes "".
@@ -83,14 +112,15 @@ use valk.json
         if this.type == TYPE.null : return null
         return this.to_string()
     }
-    /// Returns the value as an integer; text is parsed, floats are truncated, NULL is 0.
+    /// Returns the value as an integer; text is parsed, finite floats are truncated (non-finite
+    /// becomes 0, out-of-range saturates), and NULL is 0.
     + fn to_int() int {
         let type = this.type
         if type == TYPE.int : return this.int_value
         if type == TYPE.bool : return this.bool_value ? 1 : 0
-        if type == TYPE.float : return this.float_value.to(int)
+        if type == TYPE.float : return float_to_int(this.float_value)
         if type == TYPE.text || type == TYPE.blob {
-            return this.text.to_int() !? (this.text.to_float() !? 0).to(int)
+            return this.text.to_int() ! return float_to_int(this.text.to_float() !? 0.0)
         }
         return 0
     }
@@ -109,16 +139,16 @@ use valk.json
         if type == TYPE.text || type == TYPE.blob : return this.text.to_float() !? 0
         return 0
     }
-    /// Returns the value as a bool: any number other than 0, and the texts `1`, `t`, `true`,
-    /// `yes` and `on`.
+    /// Returns the value as a bool: any non-zero finite number, and the ASCII texts `1`, `t`,
+    /// `true`, `yes` and `on` (case-insensitive).
     + fn to_bool() bool {
         let type = this.type
         if type == TYPE.bool : return this.bool_value
         if type == TYPE.int : return this.int_value != 0
-        if type == TYPE.float : return this.float_value != 0
+        if type == TYPE.float : return this.float_value != 0 && !this.float_value.is_nan()
         if type == TYPE.text {
             let text = this.text
-            return text == "1" || text == "t" || text == "true" || text == "yes" || text == "on"
+            return text == "1" || text.equals_ignore_ascii_case("t") || text.equals_ignore_ascii_case("true") || text.equals_ignore_ascii_case("yes") || text.equals_ignore_ascii_case("on")
         }
         return false
     }
@@ -133,9 +163,56 @@ use valk.json
     }
 }
 
+fn float_to_int(f: float) int {
+    if !f.is_finite() : return 0
+    if f >= 9223372036854775808.0 : return int.$max
+    if f <= -9223372036854775808.0 : return int.$min
+    return f.to(int)
+}
+
+fn value_equals(a: Value, b: Value, depth: uint) bool {
+    if a.type != b.type : return false
+    let type = a.type
+    if type == TYPE.null : return true
+    if type == TYPE.bool : return a.bool_value == b.bool_value
+    if type == TYPE.int : return a.int_value == b.int_value
+    if type == TYPE.float : return a.float_value == b.float_value
+    if type == TYPE.text || type == TYPE.blob : return a.text == b.text
+    if depth >= 32 : return false
+    let ai = a.items
+    let bi = b.items
+    let alen = isset(ai) ? ai.length : 0
+    let blen = isset(bi) ? bi.length : 0
+    if alen != blen : return false
+    if !isset(ai) || !isset(bi) : return true
+    let i: uint = 0
+    while i < alen {
+        let av = ai.get(i) !? Value.null()
+        let bv = bi.get(i) !? Value.null()
+        if !value_equals(av, bv, depth + 1) : return false
+        i++
+    }
+    return true
+}
+
 extend bool {
     + fn to_sql_value() Value $auto {
         return Value.of_bool(this)
+    }
+}
+extend i8 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_int(this.to(int))
+    }
+}
+extend i16 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_int(this.to(int))
+    }
+}
+extend i32 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_int(this.to(int))
     }
 }
 extend int {
@@ -143,9 +220,29 @@ extend int {
         return Value.of_int(this)
     }
 }
+extend u8 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_int(this.to(int))
+    }
+}
+extend u16 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_int(this.to(int))
+    }
+}
+extend u32 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_int(this.to(int))
+    }
+}
 extend uint {
     + fn to_sql_value() Value $auto {
         return Value.of_int(this.to(int))
+    }
+}
+extend f32 {
+    + fn to_sql_value() Value $auto {
+        return Value.of_float(this.to(float))
     }
 }
 extend float {
@@ -189,17 +286,17 @@ fn not_given() Value {
 
     let data = ndata
 
-    #if T.$is_type_of(Value)
+    #if T.$nonnull.$is_type_of(Value)
     return data
-    #elif T.$can_convert_to(Value)
+    #elif T.$nonnull.$can_convert_to(Value)
     return data.to(Value)
-    #elif T.$has_method(to_sql_value)
+    #elif T.$nonnull.$has_method(to_sql_value)
     return data.to_sql_value()
-    #elif T.$is_bool
+    #elif T.$nonnull.$is_bool
     return Value.of_bool(data)
-    #elif T.$is_integer
+    #elif T.$nonnull.$is_integer
     return Value.of_int(data.to(int))
-    #elif T.$is_float
+    #elif T.$nonnull.$is_float
     return Value.of_float(data.to(float))
     #elif T.$nonnull.$has_method(to_json_string)
     return Value.of(data.to_json_string())

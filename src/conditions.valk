@@ -2,8 +2,9 @@
 value PART_COMPARE (0) // column operator value
 value PART_TEST (1)    // column followed by fixed text, such as ` IS NULL`
 value PART_IN (2)      // column [NOT] IN (list)
-value PART_RAW (3)     // SQL of the caller, with a mark per value
+value PART_RAW (3)     // SQL of the caller, with optional named values
 value PART_GROUP (4)
+value PART_BETWEEN (5) // column [NOT] BETWEEN low AND high
 
 // One part of a `WHERE` or `HAVING`. Its text is written straight into the statement when the
 // query is built, so adding a condition allocates nothing but the part itself.
@@ -14,10 +15,34 @@ class ConditionPart {
     // The operator of a comparison, or the fixed text of a test; always a literal
     operator: String ("")
     value: Value (Value.null())
-    // The values of a list or a raw condition
+    // The values of a list or between bounds
     values: ?Array[Value] (null)
+    // Named values for a raw SQL fragment (bound dialect-aware at build time)
+    named_values: ?Map[Value] (null)
     sql: String ("")
     group: ?Conditions (null)
+
+    fn clone() ConditionPart {
+        let vals: ?Array[Value] = null
+        let src_vals = this.values
+        if isset(src_vals) {
+            let copied = Array[Value].new(src_vals.length)
+            each src_vals as v : copied.append(v)
+            vals = copied
+        }
+        let grp = this.group
+        return ConditionPart {
+            or: this.or
+            kind: this.kind
+            column: this.column
+            operator: this.operator
+            value: this.value
+            values: vals
+            named_values: copy_named_values(this.named_values)
+            sql: this.sql
+            group: isset(grp) ? grp.clone() : null
+        }
+    }
 }
 
 /// Conditions joined by `AND` and `OR`, with groups where the two are mixed.
@@ -42,6 +67,18 @@ class ConditionPart {
     + get length: uint {
         let parts = this.parts ?! return 0
         return parts.length
+    }
+
+    /// Returns an independent deep copy of this condition group.
+    + fn clone() Conditions {
+        let out = Conditions { problem: this.problem }
+        let parts = this.parts
+        if isset(parts) {
+            let copied = Array[ConditionPart].new(parts.length)
+            each parts as part : copied.append(part.clone())
+            out.parts = copied
+        }
+        return out
     }
 
     /// Adds `column = value` with `AND`, or `column <operator> value` when given three
@@ -110,6 +147,32 @@ class ConditionPart {
     /// Adds `column NOT IN (...)` with `AND`. An empty list matches everything.
     + fn where_not_in(column: String, values: Array[Value]) SELF {
         this.add_in(false, column, values, true)
+        return this
+    }
+    /// Adds `column NOT IN (...)` with `OR`. An empty list matches everything.
+    + fn or_where_not_in(column: String, values: Array[Value]) SELF {
+        this.add_in(true, column, values, true)
+        return this
+    }
+
+    /// Adds `column BETWEEN low AND high` with `AND`.
+    + fn where_between(column: String, low: Value, high: Value) SELF {
+        this.add(ConditionPart { kind: PART_BETWEEN, column: column, operator: " BETWEEN ", values: Array[Value]{ low, high } })
+        return this
+    }
+    /// Adds `column BETWEEN low AND high` with `OR`.
+    + fn or_where_between(column: String, low: Value, high: Value) SELF {
+        this.add(ConditionPart { or: true, kind: PART_BETWEEN, column: column, operator: " BETWEEN ", values: Array[Value]{ low, high } })
+        return this
+    }
+    /// Adds `column NOT BETWEEN low AND high` with `AND`.
+    + fn where_not_between(column: String, low: Value, high: Value) SELF {
+        this.add(ConditionPart { kind: PART_BETWEEN, column: column, operator: " NOT BETWEEN ", values: Array[Value]{ low, high } })
+        return this
+    }
+    /// Adds `column NOT BETWEEN low AND high` with `OR`.
+    + fn or_where_not_between(column: String, low: Value, high: Value) SELF {
+        this.add(ConditionPart { or: true, kind: PART_BETWEEN, column: column, operator: " NOT BETWEEN ", values: Array[Value]{ low, high } })
         return this
     }
 
@@ -185,12 +248,7 @@ class ConditionPart {
     }
 
     fn add_raw(or: bool, condition: String, values: ?Map[Value]) {
-        let args = Array[Value]{}
-        let text = mark_named(condition, values, args) ! {
-            this.note(E.message)
-            return
-        }
-        this.add(ConditionPart { or: or, kind: PART_RAW, sql: text, values: args.length > 0 ? args : null })
+        this.add(ConditionPart { or: or, kind: PART_RAW, sql: condition, named_values: copy_named_values(values) })
     }
 
     fn add_group(or: bool, build: fn(Conditions)()) {
@@ -251,11 +309,66 @@ class ConditionPart {
                     }
                 }
                 out.write_byte(')')
+            } else if kind == PART_BETWEEN {
+                out.write(part.column)
+                out.write(part.operator)
+                let values = part.values
+                let low = isset(values) ? (values.get(0) !? Value.null()) : Value.null()
+                let high = isset(values) ? (values.get(1) !? Value.null()) : Value.null()
+                write_placeholder(out, args, low, dialect)
+                out.write(" AND ")
+                write_placeholder(out, args, high, dialect)
             } else if kind == PART_RAW {
-                write_marked(out, args, part.sql, part.values, dialect)
+                write_raw_fragment(out, args, part.sql, part.named_values, dialect)
             } else {
                 let group = part.group
                 if isset(group) : group.render(out, args, dialect)
+            }
+            out.write_byte(')')
+        }
+    }
+
+    // Like `render`, but throws `.syntax` when a raw fragment references a missing placeholder
+    fn render_checked(out: ByteBuffer, args: Array[Value], dialect: Dialect) !Error {
+        let parts = this.parts ?! return
+        each parts as part, index {
+            if index > 0 : out.write(part.or ? " OR " : " AND ")
+            out.write_byte('(')
+            let kind = part.kind
+            if kind == PART_COMPARE {
+                out.write(part.column)
+                out.write_byte(' ')
+                out.write(part.operator)
+                out.write_byte(' ')
+                write_placeholder(out, args, part.value, dialect)
+            } else if kind == PART_TEST {
+                out.write(part.column)
+                out.write(part.operator)
+            } else if kind == PART_IN {
+                out.write(part.column)
+                out.write(part.operator)
+                let values = part.values
+                if isset(values) {
+                    each values as value, i {
+                        if i > 0 : out.write(", ")
+                        write_placeholder(out, args, value, dialect)
+                    }
+                }
+                out.write_byte(')')
+            } else if kind == PART_BETWEEN {
+                out.write(part.column)
+                out.write(part.operator)
+                let values = part.values
+                let low = isset(values) ? (values.get(0) !? Value.null()) : Value.null()
+                let high = isset(values) ? (values.get(1) !? Value.null()) : Value.null()
+                write_placeholder(out, args, low, dialect)
+                out.write(" AND ")
+                write_placeholder(out, args, high, dialect)
+            } else if kind == PART_RAW {
+                named_into(part.sql, part.named_values, out, args, dialect) !>
+            } else {
+                let group = part.group
+                if isset(group) : group.render_checked(out, args, dialect) !>
             }
             out.write_byte(')')
         }

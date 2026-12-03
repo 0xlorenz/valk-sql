@@ -35,9 +35,7 @@ use valk.json
 /// }
 /// ```
 + fn row_to[T](row: Map[Value], bool_columns: ?Array[String] (null)) T !Error {
-    return row_to_inner[T](row, bool_columns) ! {
-        throw .error("This row does not fit the type it was read into; its columns were: " + column_names(row), "", "")
-    }
+    return row_to_inner[T](row, bool_columns) !>
 }
 
 /// Reads every row into a class or struct of your own, as `row_to` does for one.
@@ -47,6 +45,62 @@ use valk.json
         out.append(row_to[T](row, bool_columns) !>)
     }
     return out
+}
+
+// Streaming scan helpers used by Db/Tx/Statement/Query `all_to`, `one_to`, `each_to`.
+// Reuse a single `Map[Value]` across all rows instead of allocating one map per row.
+fn scan_all[T](rows: Rows, bool_columns: ?Array[String]) Array[T] !Error {
+    let out: Array[T] = .{}
+    let row: Map[Value] = .{}
+    while true {
+        let found = rows.next(row) ! {
+            rows.close()
+            throw E
+        }
+        if !found : break
+        let item = row_to_inner[T](row, bool_columns) ! {
+            rows.close()
+            throw E
+        }
+        out.append(item)
+    }
+    rows.close()
+    return out
+}
+
+fn scan_one[T](rows: Rows, bool_columns: ?Array[String]) ?T !Error {
+    let row: Map[Value] = .{}
+    let found = rows.next(row) ! {
+        rows.close()
+        throw E
+    }
+    rows.close()
+    if !found : return null
+    return row_to_inner[T](row, bool_columns) !>
+}
+
+fn scan_each[T](rows: Rows, bool_columns: ?Array[String], handler: fn(T)(bool !Error)) uint !Error {
+    let row: Map[Value] = .{}
+    let seen: uint = 0
+    while true {
+        let found = rows.next(row) ! {
+            rows.close()
+            throw E
+        }
+        if !found : break
+        let item = row_to_inner[T](row, bool_columns) ! {
+            rows.close()
+            throw E
+        }
+        seen++
+        let carry_on = handler(item) ! {
+            rows.close()
+            throw E
+        }
+        if !carry_on : break
+    }
+    rows.close()
+    return seen
 }
 
 /// Converts a class or struct's fields into a `Map[Value]` for `insert_into(...).values(...)` or
@@ -89,7 +143,7 @@ use valk.json
     return document
 }
 
-fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !LookupError {
+fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !Error {
     #if !T.$nonnull.$is_structural
     #error "row_to requires a class or struct type"
     #else
@@ -102,15 +156,20 @@ fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !LookupError
             #else
             #error "Skipped SQL property has no default value"
             #end
-            #elif prop.$has_explicit_default_value || prop.$type.$is_nullable || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            #elif prop.$type.$is_nullable
+            let col_name = prop.$tag("sql", prop.name)
+            let cell = row.get(col_name) ! return prop.$default_value
+            if cell.is_null() : return null
+            return sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            #elif prop.$has_explicit_default_value || (prop.$has_tag("omitempty") && prop.$has_default_value)
             let col_name = prop.$tag("sql", prop.name)
             let cell = row.get(col_name) ! return prop.$default_value
             if cell.is_null() : return prop.$default_value
-            return sql_value_to[prop](cell, col_name, bool_columns) !>
+            return sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
             #else
             let col_name = prop.$tag("sql", prop.name)
-            let cell = row.get(col_name) ! throw .missing
-            return sql_value_to[prop](cell, col_name, bool_columns) !>
+            let cell = row.get(col_name) ! throw scan_error(row, prop.name, col_name, "missing required column")
+            return sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
             #end
         }
         #end
@@ -119,7 +178,7 @@ fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !LookupError
     #end
 }
 
-fn sql_value_to[FT](cell: Value, col_name: String, bool_columns: ?Array[String]) FT !LookupError {
+fn sql_value_to[FT](cell: Value, field_name: String, col_name: String, bool_columns: ?Array[String], row: Map[Value]) FT !Error {
     #if FT.$is_nullable
     if cell.is_null() : return null
     #end
@@ -132,35 +191,119 @@ fn sql_value_to[FT](cell: Value, col_name: String, bool_columns: ?Array[String])
     }
     return value_to_json(cell)
     #else
-    if cell.is_null() : throw .missing
+    if cell.is_null() : throw scan_error(row, field_name, col_name, "unexpected NULL for non-nullable field")
 
     #if FT.$nonnull.$is_bool
     if cell.type == TYPE.bool : return cell.bool_value
     if cell.type == TYPE.int && (cell.int_value == 0 || cell.int_value == 1) : return cell.int_value != 0
     if isset(bool_columns) && bool_columns.contains(col_name) : return cell.to_bool()
-    throw .missing
+    throw scan_error(row, field_name, col_name, "expected bool (or 0/1 int), got " + value_type_name(cell.type))
     #elif FT.$nonnull.$is_type_of(String)
-    if cell.type != TYPE.text && cell.type != TYPE.blob : throw .missing
+    if cell.type != TYPE.text && cell.type != TYPE.blob {
+        throw scan_error(row, field_name, col_name, "expected text/blob, got " + value_type_name(cell.type))
+    }
     return cell.text
+    #elif FT.$nonnull.$is_enum && FT.$nonnull.$is_integer
+    let number = sql_cell_to_int(cell) ! {
+        throw scan_error(row, field_name, col_name, "expected integer for enum, got " + value_type_name(cell.type))
+    }
+    each FT.$nonnull.items() as item {
+        if item.to(int) == number : return item
+    }
+    throw scan_error(row, field_name, col_name, "integer value %{number} is not a valid enum variant")
+    #elif FT.$nonnull.$is_integer
+    let number = sql_cell_to_int(cell) ! {
+        throw scan_error(row, field_name, col_name, "expected integer, got " + value_type_name(cell.type))
+    }
+    #if FT.$nonnull.$is_signed
+    if number < FT.$nonnull.$min.to(int) || number > FT.$nonnull.$max.to(int) {
+        throw scan_error(row, field_name, col_name, "integer value %{number} is out of range")
+    }
+    return number.to(FT.$nonnull)
+    #else
+    if number < 0 {
+        throw scan_error(row, field_name, col_name, "negative integer %{number} for unsigned field")
+    }
+    let u = number.to(uint)
+    #if size_of(FT.$nonnull) < size_of(uint)
+    if u > FT.$nonnull.$max.to(uint) {
+        throw scan_error(row, field_name, col_name, "integer value %{u} is out of range")
+    }
+    #end
+    return u.to(FT.$nonnull)
+    #end
+    #elif FT.$nonnull.$is_float
+    if cell.type == TYPE.float {
+        let f = cell.float_value
+        let converted = f.to(FT.$nonnull)
+        if size_of(FT.$nonnull) == 4 && f.is_finite() && !converted.is_finite() {
+            throw scan_error(row, field_name, col_name, "float value overflows f32")
+        }
+        return converted
+    }
+    if cell.type == TYPE.int : return cell.int_value.to(FT.$nonnull)
+    throw scan_error(row, field_name, col_name, "expected number, got " + value_type_name(cell.type))
+    #elif FT.$nonnull.$has_method(from_sql_value)
+    return FT.$nonnull.from_sql_value(cell) ! {
+        throw scan_error(row, field_name, col_name, "from_sql_value conversion failed")
+    }
     #elif FT.$nonnull.$has_method(from_json_value) || FT.$nonnull.$has_method(from_json_value_auto)
     let direct = value_to_json(cell).to_type[FT.$nonnull]() ! {
         if cell.type == TYPE.text || cell.type == TYPE.blob {
-            let decoded = json.decode(cell.text) ! throw .missing
-            if !decoded.is_string : return decoded.to_type[FT.$nonnull]() !>
+            let decoded = json.decode(cell.text) ! {
+                throw scan_error(row, field_name, col_name, "invalid JSON or incompatible value")
+            }
+            if !decoded.is_string {
+                return decoded.to_type[FT.$nonnull]() ! {
+                    throw scan_error(row, field_name, col_name, "JSON value does not match target type")
+                }
+            }
         }
-        throw .missing
+        throw scan_error(row, field_name, col_name, "value does not match target type")
     }
     return direct
     #elif FT.$nonnull.$is_structural
     if cell.type == TYPE.text || cell.type == TYPE.blob {
-        let decoded = json.decode(cell.text) ! throw .missing
-        return decoded.to_type[FT.$nonnull]() !>
+        let decoded = json.decode(cell.text) ! {
+            throw scan_error(row, field_name, col_name, "invalid JSON for nested object")
+        }
+        return decoded.to_type[FT.$nonnull]() ! {
+            throw scan_error(row, field_name, col_name, "JSON object does not match nested field type")
+        }
+    }
+    throw scan_error(row, field_name, col_name, "expected JSON text for nested object, got " + value_type_name(cell.type))
+    #else
+    return value_to_json(cell).to_type[FT.$nonnull]() ! {
+        throw scan_error(row, field_name, col_name, "value does not match target type")
+    }
+    #end
+    #end
+}
+
+fn sql_cell_to_int(cell: Value) int !LookupError {
+    if cell.type == TYPE.int : return cell.int_value
+    if cell.type == TYPE.float {
+        let f = cell.float_value
+        if !f.is_finite() || f >= 9223372036854775808.0 || f < -9223372036854775808.0 : throw .missing
+        let n = f.to(int)
+        if n.to(float) != f : throw .missing
+        return n
     }
     throw .missing
-    #else
-    return value_to_json(cell).to_type[FT.$nonnull]() !>
-    #end
-    #end
+}
+
+fn value_type_name(t: TYPE) String {
+    if t == TYPE.null : return "NULL"
+    if t == TYPE.bool : return "bool"
+    if t == TYPE.int : return "int"
+    if t == TYPE.float : return "float"
+    if t == TYPE.text : return "text"
+    if t == TYPE.blob : return "blob"
+    return "list"
+}
+
+fn scan_error(row: Map[Value], field_name: String, col_name: String, reason: String) Error {
+    return .error("This row does not fit the type it was read into: field '" + field_name + "' (column '" + col_name + "'): " + reason + "; its columns were: " + column_names(row), "", "")
 }
 
 fn field_to_sql_value(ndata: $T) Value {
@@ -182,14 +325,18 @@ fn field_to_sql_value(ndata: $T) Value {
     return Value.of_int(data.to(int))
     #elif T.$nonnull.$is_float
     return Value.of_float(data.to(float))
+    #elif T.$nonnull.$has_method(to_sql_value)
+    let v = data.to_sql_value()
+    if v.type == TYPE.list : return Value.of(json.encode(data))
+    return v
+    #elif T.$nonnull.$can_convert_to(Value)
+    let v = data.to(Value)
+    if v.type == TYPE.list : return Value.of(json.encode(data))
+    return v
     #elif T.$nonnull.$has_method(to_json_string)
     return Value.of(data.to_json_string())
     #elif T.$nonnull.$has_method(write_json_auto)
     return Value.of(json.encode(data))
-    #elif T.$nonnull.$has_method(to_sql_value)
-    return data.to_sql_value()
-    #elif T.$nonnull.$can_convert_to(Value)
-    return data.to(Value)
     #elif T.$nonnull.$is_structural
     return Value.of(json.encode(data))
     #else
@@ -220,7 +367,7 @@ fn sql_is_empty(data: $T) bool {
     #elif T.$nonnull.$is_bool
     return !data
     #elif T.$nonnull.$is_integer
-    #if T.$is_signed
+    #if T.$nonnull.$is_signed
     return data.to(int) == 0
     #else
     return data.to(uint) == 0

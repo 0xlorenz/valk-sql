@@ -16,6 +16,7 @@ class FakeDriver is sql.Driver {
     /// Only fail a statement that contains this text; empty fails the next statement
     + fail_when: String ("")
     + closed: bool (false)
+    + ping_ok: bool (true)
     + fail_commit: bool (false)
     + transactions: Array[String] (.{})
 
@@ -36,7 +37,9 @@ class FakeDriver is sql.Driver {
     fn record(statement: String, args: Array[sql.Value]) !sql.Error {
         if this.closed : throw .closed("closed", "", "")
         this.statements.append(statement)
-        this.statement_args.append(args)
+        let copy = Array[sql.Value].new(args.length)
+        each args as v : copy.append(v)
+        this.statement_args.append(copy)
         if this.fail_with.length > 0 {
             if this.fail_when.length > 0 && !statement.contains(this.fail_when) : return
             let message = this.fail_with
@@ -59,7 +62,7 @@ class FakeDriver is sql.Driver {
         this.transactions.append("rollback")
     }
     + fn ping() bool {
-        return !this.closed
+        return !this.closed && this.ping_ok
     }
     + fn close() {
         this.closed = true

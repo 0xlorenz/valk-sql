@@ -1,4 +1,11 @@
 use valk.time
+use valk.sync
+
+class PoolEntry {
+    db: Db
+    created_us: uint (0)
+    idle_since_us: uint (0)
+}
 
 /// A set of connections that are opened once and handed out as they are needed.
 ///
@@ -31,11 +38,26 @@ use valk.time
     /// Whether `get` checks an idle connection before handing it out, which costs a round trip
     /// and catches a connection the database dropped in the meantime.
     + check_on_get: bool (false)
-    idle: Array[Db] (.{})
+    /// Maximum time a connection may sit idle before `get` closes it and opens a fresh one, in
+    /// milliseconds. 0 disables idle eviction.
+    + max_idle_ms: uint (0)
+    /// Maximum total age of a connection from creation before it is closed and replaced, in
+    /// milliseconds. 0 disables lifetime eviction.
+    + max_lifetime_ms: uint (0)
+    idle: Array[PoolEntry] (.{})
+    active: Array[PoolEntry] (.{})
+    waiters: Array[sync.Waker] (.{})
     /// How many connections the pool has: idle plus handed out.
     ~ size: uint (0)
     /// How many connections are handed out at this moment.
     ~ in_use: uint (0)
+    /// Whether `close()` has been called on this pool.
+    ~ closed: bool (false)
+
+    /// How many idle connections are currently waiting in the pool.
+    + get idle_count: uint {
+        return this.idle.length
+    }
 
     /// Creates a pool. No connection is opened until the first `get`.
     + static fn new(open: fn()(Db !Error), max_connections: uint (8), max_idle: uint (4)) Pool {
@@ -49,21 +71,30 @@ use valk.time
     /// Takes a connection out of the pool, opening one when none is idle.
     ///
     /// Waits when the pool is at `max_connections` and every connection is handed out, and
-    /// throws `timeout` when none comes back in time. Give it back with `put`, which belongs in
-    /// a `defer` right after the `get`.
+    /// throws `timeout` when none comes back in time, or `closed` if the pool has been closed.
+    /// Give it back with `put` (or `discard` if the connection broke), or use `with` for
+    /// automatic lifecycle handling.
     + fn get() Db !Error {
+        if this.closed : throw .closed("This pool is closed", "", "")
         let deadline: uint = 0
-        if this.wait_timeout_ms > 0 : deadline = time.mono_us() + this.wait_timeout_ms * 1000
+        if this.wait_timeout_ms > 0 {
+            let max_ms = uint.$max / 1000
+            let timeout_us = this.wait_timeout_ms > max_ms ? uint.$max : this.wait_timeout_ms * 1000
+            let now = time.mono_us()
+            deadline = now > uint.$max - timeout_us ? uint.$max : now + timeout_us
+        }
         while true {
+            if this.closed : throw .closed("This pool is closed", "", "")
             while this.idle.length > 0 {
-                let db = this.idle.pop_last() ! break
-                if this.check_on_get && !db.ping() {
-                    db.close()
+                let entry = this.idle.pop_last() ! break
+                if this.is_expired(entry) || (this.check_on_get && !entry.db.ping()) {
+                    entry.db.close()
                     this.drop()
                     continue
                 }
+                this.active.append(entry)
                 this.in_use++
-                return db
+                return entry.db
             }
 
             if this.max_connections == 0 || this.size < this.max_connections {
@@ -71,41 +102,159 @@ use valk.time
                 this.size++
                 let db = this.open() ! {
                     this.drop()
+                    this.wake_one()
                     throw E
                 }
+                if this.closed {
+                    db.close()
+                    this.drop()
+                    this.wake_one()
+                    throw .closed("This pool is closed", "", "")
+                }
+                this.active.append(PoolEntry { db: db, created_us: time.mono_us() })
                 this.in_use++
                 return db
             }
 
-            if deadline > 0 && time.mono_us() >= deadline {
-                throw .timeout("No connection came back within %{this.wait_timeout_ms}ms", "", "")
+            let wait_ms: uint = 0
+            if deadline > 0 {
+                let now = time.mono_us()
+                if now >= deadline {
+                    throw .timeout("No connection came back within %{this.wait_timeout_ms}ms", "", "")
+                }
+                let rem_us = deadline - now
+                wait_ms = rem_us > uint.$max - 999 ? (rem_us / 1000) : ((rem_us + 999) / 1000)
+                if wait_ms == 0 : wait_ms = 1
             }
-            // Waiting yields to the other coroutines on this thread
-            time.sleep_ms(1)
+
+            let waker = sync.Waker.new() ! {
+                time.sleep_ms(1)
+                continue
+            }
+            this.waiters.append(waker)
+            waker.wait(wait_ms)
+            this.remove_waiter(waker)
         }
     }
 
-    /// Gives a connection back. One beyond `max_idle` is closed instead of kept.
+    /// Gives a connection back. One beyond `max_idle`, past `max_lifetime_ms`, or returned to a
+    /// closed pool is closed instead of kept. Calling `put` twice for the same checkout is ignored.
     + fn put(db: Db) {
+        let entry = this.take_active(db) ?! return
         if this.in_use > 0 : this.in_use--
-        if this.idle.length >= this.max_idle {
+        let lifetime_over = this.max_lifetime_ms > 0 && pool_expired(entry.created_us, time.mono_us(), this.max_lifetime_ms)
+        if this.closed || lifetime_over || this.idle.length >= this.max_idle {
             db.close()
             this.drop()
+            this.wake_one()
             return
         }
-        this.idle.append(db)
+        entry.idle_since_us = time.mono_us()
+        this.idle.append(entry)
+        this.wake_one()
+    }
+
+    /// Discards a broken or errored connection instead of returning it to the idle list,
+    /// closing it and freeing its pool slot for waiting callers.
+    + fn discard(db: Db) {
+        let entry = this.take_active(db) ?! return
+        if this.in_use > 0 : this.in_use--
+        entry.db.close()
+        this.drop()
+        this.wake_one()
+    }
+
+    /// Borrows a connection for `work` and returns it automatically when `work` finishes.
+    /// If `work` throws `.closed` or `.connect`, the broken connection is discarded instead of
+    /// returned to the idle list.
+    + fn with(work: fn(Db)(!Error)) !Error {
+        let db = this.get() !>
+        work(db) ! {
+            if E is .closed || E is .connect : this.discard(db)
+            else : this.put(db)
+            throw E
+        }
+        this.put(db)
     }
 
     /// Closes every idle connection. Connections that are handed out are left alone.
     + fn close_idle() {
-        each this.idle as db {
-            db.close()
+        each this.idle as entry {
+            entry.db.close()
             this.drop()
         }
         this.idle.clear()
+        this.wake_all()
+    }
+
+    /// Gracefully shuts down the pool: marks it closed, closes all idle connections, and wakes
+    /// any waiting `get()` calls with `.closed`. Checked-out connections are closed when returned.
+    + fn close() {
+        this.closed = true
+        each this.idle as entry {
+            entry.db.close()
+            this.drop()
+        }
+        this.idle.clear()
+        this.wake_all()
+    }
+
+    fn is_expired(entry: PoolEntry) bool {
+        if this.max_idle_ms == 0 && this.max_lifetime_ms == 0 : return false
+        let now = time.mono_us()
+        if this.max_lifetime_ms > 0 && pool_expired(entry.created_us, now, this.max_lifetime_ms) : return true
+        if this.max_idle_ms > 0 && pool_expired(entry.idle_since_us, now, this.max_idle_ms) : return true
+        return false
+    }
+
+    fn take_active(db: Db) ?PoolEntry {
+        let list = this.active
+        let i: uint = 0
+        while i < list.length {
+            let entry = list.get(i) ! break
+            if entry.db == db {
+                list.remove(i)
+                return entry
+            }
+            i++
+        }
+        return null
+    }
+
+    fn remove_waiter(target: sync.Waker) {
+        let list = this.waiters
+        let i: uint = 0
+        while i < list.length {
+            let w = list.get(i) ! break
+            if w == target {
+                list.remove(i)
+                return
+            }
+            i++
+        }
+    }
+
+    fn wake_one() {
+        if this.waiters.length == 0 : return
+        let w = this.waiters.get(0) ! return
+        this.waiters.remove(0)
+        w.wake()
+    }
+
+    fn wake_all() {
+        each this.waiters as w : w.wake()
+        this.waiters.clear()
     }
 
     fn drop() {
         if this.size > 0 : this.size--
     }
+}
+
+fn pool_expired(since_us: uint, now_us: uint, limit_ms: uint) bool {
+    if now_us <= since_us : return false
+    let elapsed_us = now_us - since_us
+    let max_ms = uint.$max / 1000
+    let limit_us = limit_ms > max_ms ? uint.$max : limit_ms * 1000
+    return elapsed_us >= limit_us
 }

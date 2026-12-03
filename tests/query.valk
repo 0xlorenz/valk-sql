@@ -592,3 +592,265 @@ test "Insert and update columns must be names" {
     }
     assert(false)
 }
+
+test "RETURNING with one() and value() does not emit LIMIT 1" {
+    let driver = fake()
+    driver.dialect_kind = sql.Dialect.postgres
+    let db = fake_db(driver)
+    driver.answer = .{ row(.{ "id" => sql.Value.of_int(42) }) }
+
+    let inserted = db.insert_into("users").values(.{ "name" => "Ada" }).returning("id").one() ! { println(E.message) assert(false) return }
+    assert(isset(inserted))
+    assert((driver.statements.get(0) !? "") == "INSERT INTO users (name) VALUES ($1) RETURNING id")
+
+    let id_val = db.insert_into("users").values(.{ "name" => "Bob" }).returning("id").value() ! { println(E.message) assert(false) return }
+    assert(id_val.to_int() == 42)
+    assert((driver.statements.get(1) !? "") == "INSERT INTO users (name) VALUES ($1) RETURNING id")
+
+    db.update("users").set("name", "Grace").where("id", 42).returning("id").one() ! { println(E.message) assert(false) return }
+    assert((driver.statements.get(2) !? "") == "UPDATE users SET name = $1 WHERE (id = $2) RETURNING id")
+
+    db.delete_from("users").where("id", 42).returning("id").value() ! { println(E.message) assert(false) return }
+    assert((driver.statements.get(3) !? "") == "DELETE FROM users WHERE (id = $1) RETURNING id")
+}
+
+test "Expanded Query builder features: distinct, joins, between, or_*, locking, clone, exists, INSERT IGNORE" {
+    // distinct, right_join, cross_join, where_between, or_*, for_update, for_share
+    let q = sql.Query.select("u.id")
+        .distinct()
+        .from("users u")
+        .right_join("teams t", "t.id = u.team_id")
+        .cross_join("roles r")
+        .where_between("u.age", 18, 65)
+        .or_where_between("u.score", 90, 100)
+        .where_not_between("u.rank", 1, 3)
+        .or_where_not_between("u.level", 0, 1)
+        .or_where_in("u.id", .{ sql.Value.of_int(1), sql.Value.of_int(2) })
+        .or_where_not_in("u.status", .{ sql.Value.of("banned") })
+        .or_where_null("u.deleted_at")
+        .or_where_not_null("u.verified_at")
+        .group_by("u.id")
+        .having_group(fn(h: sql.Conditions) {
+            h.where("count(*)", ">", 1)
+        })
+        .or_having_group(fn(h: sql.Conditions) {
+            h.where("sum(u.score)", ">=", 10)
+            h.or_where_not_in("u.id", .{ sql.Value.of_int(99) })
+        })
+        .for_update()
+
+    let sql_pg, args_pg = q.to_sql_args(sql.Dialect.postgres)
+    assert(sql_pg == "SELECT DISTINCT u.id FROM users u RIGHT JOIN teams t ON t.id = u.team_id CROSS JOIN roles r WHERE (u.age BETWEEN $1 AND $2) OR (u.score BETWEEN $3 AND $4) AND (u.rank NOT BETWEEN $5 AND $6) OR (u.level NOT BETWEEN $7 AND $8) OR (u.id IN ($9, $10)) OR (u.status NOT IN ($11)) OR (u.deleted_at IS NULL) OR (u.verified_at IS NOT NULL) GROUP BY u.id HAVING ((count(*) > $12)) OR ((sum(u.score) >= $13) OR (u.id NOT IN ($14))) FOR UPDATE")
+    assert(args_pg.length == 14)
+
+    // for_share
+    assert(sql.Query.select().from("t").for_share().to_sql() == "SELECT * FROM t FOR SHARE")
+
+    // clone produces independent copy
+    let base = sql.Query.select().from("users").where("active", true)
+    let c1 = base.clone().where("role", "admin").limit(5)
+    let c2 = base.clone().where("role", "member").offset(10)
+    assert(base.to_sql() == "SELECT * FROM users WHERE (active = ?)")
+    assert(c1.to_sql() == "SELECT * FROM users WHERE (active = ?) AND (role = ?) LIMIT 5")
+    assert(c2.to_sql() == "SELECT * FROM users WHERE (active = ?) AND (role = ?) LIMIT -1 OFFSET 10")
+
+    // MySQL INSERT IGNORE option on on_conflict_nothing
+    let ins_ignore = sql.Query.insert_into("users").values(.{ "name" => "Ada" }).on_conflict_nothing(.{ "name" }, true)
+    assert(ins_ignore.to_sql(sql.Dialect.mysql) == "INSERT IGNORE INTO users (name) VALUES (?)")
+    assert(ins_ignore.to_sql(sql.Dialect.postgres) == "INSERT INTO users (name) VALUES ($1) ON CONFLICT (name) DO NOTHING")
+
+    // exists(), query(), each_row(), build_into(), count() with distinct() and whitespace
+    let driver = fake()
+    let db = fake_db(driver)
+    driver.answer = .{ row(.{ "1" => sql.Value.of_int(1) }) }
+    let has_rows = db.select("name").distinct().from("users").where("active", true).order_by("name").for_update().exists() ! { println(E.message) assert(false) return }
+    assert(has_rows)
+    assert((driver.statements.get(0) !? "") == "SELECT 1 FROM users WHERE (active = ?) LIMIT 1")
+
+    driver.answer = .{}
+    assert(!(db.select().from("users").exists() ! { assert(false) return }))
+
+    // count() with distinct() flag and with tab before DISTINCT
+    driver.answer = .{ row(.{ "n" => sql.Value.of_int(5) }) }
+    assert((db.select("city").distinct().from("users").for_update().count() ! { assert(false) return }) == 5)
+    assert((driver.statements.get(2) !? "") == "SELECT count(*) AS n FROM (SELECT DISTINCT city FROM users) AS counted")
+    assert((db.select("\tDISTINCT\tcity").from("users").count() ! { assert(false) return }) == 5)
+    assert((driver.statements.get(3) !? "") == "SELECT count(*) AS n FROM (SELECT \tDISTINCT\tcity FROM users) AS counted")
+
+    // Buffer-reusing build_into
+    let buf = ByteBuffer.new(64)
+    let out_args = Array[sql.Value]{}
+    sql.Query.select().from("t").where("a", 1).build_into(buf, out_args, sql.Dialect.postgres)
+    assert(buf.to_string() == "SELECT * FROM t WHERE (a = $1)" && out_args.length == 1)
+
+    // Query.query(), Query.each_row(), Query.all_to(), Query.one_to(), Query.each_to()
+    driver.answer = .{
+        row(.{ "id" => sql.Value.of_int(1), "name" => sql.Value.of("Ada"), "nickname" => sql.Value.null(), "active" => sql.Value.of_int(1) })
+        row(.{ "id" => sql.Value.of_int(2), "name" => sql.Value.of("Bob"), "nickname" => sql.Value.of("b"), "active" => sql.Value.of_int(0) })
+    }
+    let qr = db.select().from("users").query() ! { assert(false) return }
+    let row_buf: Map[sql.Value] = .{}
+    assert(qr.next(row_buf) ! { assert(false) return })
+    qr.close()
+
+    let seen_q = db.select().from("users").each_row(fn(r: Map[sql.Value]) bool !sql.Error {
+        return true
+    }) ! { assert(false) return }
+    assert(seen_q == 2)
+
+    let all_users = db.select().from("users").all_to[TestUser]() ! { println(E.message) assert(false) return }
+    assert(all_users.length == 2 && (all_users.get(0) ! { assert(false) return }).name == "Ada")
+    let one_user = db.select().from("users").one_to[TestUser]() ! { println(E.message) assert(false) return }
+    assert(isset(one_user) && one_user.id == 1)
+    let each_names: Array[String] = .{}
+    let each_seen = db.select().from("users").each_to[TestUser](fn(u: TestUser) bool !sql.Error {
+        each_names.append(u.name)
+        return each_names.length < 2
+    }) ! { println(E.message) assert(false) return }
+    assert(each_seen == 2 && each_names.length == 2)
+}
+
+test "MySQL escapes and literal 0x01 bytes in raw fragments" {
+    let q = sql.Query.select().from("t")
+        .where_raw("msg = 'it\\'s :not_a_param' AND raw = '\x01' AND id = :id", .{ "id" => 9 })
+    let my_sql, my_args = q.to_sql_args(sql.Dialect.mysql)
+    assert(my_sql == "SELECT * FROM t WHERE (msg = 'it\\'s :not_a_param' AND raw = '\x01' AND id = ?)")
+    assert(my_args.length == 1 && (my_args.get(0) !? sql.Value.null()).to_int() == 9)
+
+    let pg_q = sql.Query.select().from("t")
+        .where_raw("raw = '\x01' AND id = :id", .{ "id" => 3 })
+    let pg_sql, pg_args = pg_q.to_sql_args(sql.Dialect.postgres)
+    assert(pg_sql == "SELECT * FROM t WHERE (raw = '\x01' AND id = $1)")
+    assert(pg_args.length == 1)
+}
+
+test "Query validation, checked pagination arithmetic, strict column names, and chunk state restoration" {
+    let driver = fake()
+    let db = fake_db(driver)
+
+    // Empty INSERT, empty UPDATE, empty table rejected
+    let empty_ins = false
+    db.insert_into("t").run() ! { empty_ins = E is .syntax }
+    assert(empty_ins)
+    let empty_upd = false
+    db.update("t").where("id", 1).run() ! { empty_upd = E is .syntax }
+    assert(empty_upd)
+    let empty_del = false
+    db.delete_from("").run() ! { empty_del = E is .syntax }
+    assert(empty_del)
+
+    // Checked multiplication in Query.page
+    let page_overflow = false
+    db.select().from("t").page(uint.$max, 2).all() ! { page_overflow = E is .syntax && E.message.contains("overflow") }
+    assert(page_overflow)
+
+    // Tightened is_column_name rejects malformed identifiers
+    let bad_dots = false
+    db.update("t").set("a..b", 1).run() ! { bad_dots = E is .syntax }
+    assert(bad_dots)
+    let bad_unsep = false
+    db.update("t").set("a\"b\"c", 1).run() ! { bad_unsep = E is .syntax }
+    assert(bad_unsep)
+    let bad_empty_quote = false
+    db.update("t").set("\"\"", 1).run() ! { bad_empty_quote = E is .syntax }
+    assert(bad_empty_quote)
+    let bad_lead_dot = false
+    db.update("t").set(".a", 1).run() ! { bad_lead_dot = E is .syntax }
+    assert(bad_lead_dot)
+    assert(driver.statements.length == 0)
+
+    // chunk() and chunk_by_id() restore original Query state on both success and error
+    driver.answer = .{ row(.{ "id" => sql.Value.of_int(1) }) }
+    let q_chunk = db.select().from("t").where("active", true).order_by("name DESC").limit(50).offset(5)
+    let before_sql = q_chunk.to_sql()
+    q_chunk.chunk(10, fn(rows: Array[Map[sql.Value]]) bool !sql.Error { return true }) ! { assert(false) return }
+    assert(q_chunk.to_sql() == before_sql)
+
+    q_chunk.chunk_by_id("id", 10, fn(rows: Array[Map[sql.Value]]) bool !sql.Error { return true }) ! { assert(false) return }
+    assert(q_chunk.to_sql() == before_sql)
+
+    // Restore even when query throws midway
+    driver.fail_with = "boom"
+    let chunk_threw = false
+    q_chunk.chunk_by_id("id", 10, fn(rows: Array[Map[sql.Value]]) bool !sql.Error { return true }) ! { chunk_threw = true }
+    assert(chunk_threw)
+    assert(q_chunk.to_sql() == before_sql)
+}
+
+test "Tx savepoints, nested transactions, parity methods, and use-after-close rejection" {
+    let driver = fake()
+    driver.dialect_kind = sql.Dialect.postgres
+    let db = fake_db(driver)
+
+    let tx = db.begin_transaction(true) ! { assert(false) return }
+    assert(tx.dialect == sql.Dialect.postgres)
+    assert((driver.transactions.get(0) !? "") == "begin immediate")
+
+    // Manual savepoints
+    tx.savepoint("s1") ! { assert(false) return }
+    tx.exec("INSERT INTO t VALUES (:v)", .{ "v" => 1 }) ! { assert(false) return }
+    tx.rollback_to("s1") ! { assert(false) return }
+    tx.release("s1") ! { assert(false) return }
+    assert((driver.statements.get(0) !? "") == "SAVEPOINT s1")
+    assert((driver.statements.get(2) !? "") == "ROLLBACK TO SAVEPOINT s1")
+    assert((driver.statements.get(3) !? "") == "RELEASE SAVEPOINT s1")
+
+    // Invalid savepoint name rejected
+    let bad_sp = false
+    tx.savepoint("bad; DROP TABLE t") ! { bad_sp = E is .syntax }
+    assert(bad_sp)
+
+    // Nested tx.transaction (commits via release on success)
+    driver.statements.clear()
+    tx.transaction(fn(inner: sql.Tx) !sql.Error {
+        inner.exec_raw("INSERT INTO t VALUES ($1)", .{ sql.Value.of_int(2) }) !>
+    }) ! { assert(false) return }
+    assert((driver.statements.get(0) !? "") == "SAVEPOINT sp_1")
+    assert((driver.statements.get(1) !? "") == "INSERT INTO t VALUES ($1)")
+    assert((driver.statements.get(2) !? "") == "RELEASE SAVEPOINT sp_1")
+
+    // Nested tx.transaction rolls back to savepoint on error without closing outer tx
+    driver.statements.clear()
+    let inner_failed = false
+    tx.transaction(fn(inner: sql.Tx) !sql.Error {
+        inner.exec_raw("INSERT INTO t VALUES ($1)", .{ sql.Value.of_int(3) }) !>
+        throw .constraint("dup", "23505", "")
+    }) ! { inner_failed = E is .constraint }
+    assert(inner_failed && tx.open)
+    assert((driver.statements.get(0) !? "") == "SAVEPOINT sp_2")
+    assert((driver.statements.get(2) !? "") == "ROLLBACK TO SAVEPOINT sp_2")
+    assert((driver.statements.get(3) !? "") == "RELEASE SAVEPOINT sp_2")
+
+    // Tx.each_row, Tx.all_to, Tx.one_to, Tx.each_to, Tx.select/insert_into/update/delete_from
+    driver.answer = .{
+        row(.{ "id" => sql.Value.of_int(1), "name" => sql.Value.of("Ada"), "nickname" => sql.Value.null(), "active" => sql.Value.of_bool(true) })
+    }
+    assert((tx.each_row("SELECT * FROM users", null, fn(r: Map[sql.Value]) bool !sql.Error { return true }) ! { assert(false) return }) == 1)
+    assert((tx.all_to[TestUser]("SELECT * FROM users") ! { assert(false) return }).length == 1)
+    assert(isset(tx.one_to[TestUser]("SELECT * FROM users") ! { assert(false) return }))
+    assert((tx.each_to[TestUser]("SELECT * FROM users", null, fn(u: TestUser) bool !sql.Error { return true }) ! { assert(false) return }) == 1)
+    assert((tx.all_raw_to[TestUser]("SELECT * FROM users") ! { assert(false) return }).length == 1)
+    assert(isset(tx.select().from("users").one() ! { assert(false) return }))
+    tx.insert_into("users").values(.{ "name" => "Ada" }).run() ! { assert(false) return }
+    tx.update("users").set("name", "Bob").where("id", 1).run() ! { assert(false) return }
+    tx.delete_from("users").where("id", 1).run() ! { assert(false) return }
+
+    // Keep a query created on tx, then rollback tx
+    let dangling = tx.select().from("users")
+    tx.rollback() ! { assert(false) return }
+    assert(!tx.open)
+
+    // Use-after-close on Tx must throw .closed
+    let closed_exec = false
+    tx.exec("SELECT 1") ! { closed_exec = E is .closed }
+    assert(closed_exec)
+    let closed_raw = false
+    tx.all_raw("SELECT 1") ! { closed_raw = E is .closed }
+    assert(closed_raw)
+    let closed_sp = false
+    tx.savepoint("s2") ! { closed_sp = E is .closed }
+    assert(closed_sp)
+    let closed_q = false
+    dangling.all() ! { closed_q = E is .closed }
+    assert(closed_q)
+}

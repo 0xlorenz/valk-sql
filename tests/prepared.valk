@@ -59,3 +59,100 @@ test "Prepared statements" {
     tx.commit() ! { assert(false) return }
     assert((lite.statements.get(0) !? "") == "UPDATE t SET b = ? WHERE a = ?")
 }
+
+class StmtRow {
+    id: int
+    name: String
+}
+
+test "Prepared statement positional fast paths, streaming, batching, and typed scans" {
+    let driver = fake()
+    driver.dialect_kind = sql.Dialect.postgres
+    let db = fake_db(driver)
+
+    let ins = db.prepare("INSERT INTO items (id, name) VALUES (:id, :name)") ! { assert(false) return }
+    assert(ins.param_count == 2)
+
+    // Positional exec_args
+    assert((ins.exec_args(.{ sql.Value.of_int(1), sql.Value.of("one") }) ! { assert(false) return }) == 1)
+    assert((driver.statements.get(0) !? "") == "INSERT INTO items (id, name) VALUES ($1, $2)")
+    let a0 = driver.statement_args.get(0) !? .{}
+    assert((a0.get(0) !? sql.Value.null()).to_int() == 1 && (a0.get(1) !? sql.Value.null()).to_string() == "one")
+
+    // Wrong arg count throws syntax
+    let wrong_count = false
+    ins.exec_args(.{ sql.Value.of_int(1) }) ! { wrong_count = E is .syntax }
+    assert(wrong_count)
+
+    // List arg throws syntax
+    let list_err = false
+    ins.exec_args(.{ sql.Value.of_int(1), sql.Value.of_list(.{ sql.Value.of("a") }) }) ! { list_err = E is .syntax }
+    assert(list_err)
+
+    // exec_many (named, reusing buffer)
+    driver.statements.clear()
+    driver.statement_args.clear()
+    let total = ins.exec_many(.{
+        .{ "id" => 10, "name" => "ten" }
+        .{ "id" => 20, "name" => "twenty" }
+    }) ! { println(E.message) assert(false) return }
+    assert(total == 2)
+    assert(driver.statements.length == 2)
+    let m0 = driver.statement_args.get(0) !? .{}
+    let m1 = driver.statement_args.get(1) !? .{}
+    assert((m0.get(0) !? sql.Value.null()).to_int() == 10 && (m1.get(0) !? sql.Value.null()).to_int() == 20)
+
+    // exec_many_args (positional)
+    let total2 = ins.exec_many_args(.{
+        .{ sql.Value.of_int(30), sql.Value.of("thirty") }
+        .{ sql.Value.of_int(40), sql.Value.of("forty") }
+    }) ! { println(E.message) assert(false) return }
+    assert(total2 == 2)
+
+    // Reads: all_args, one_args, value_args, each_row, each_row_args, and *_to
+    driver.answer = .{
+        row(.{ "id" => sql.Value.of_int(1), "name" => sql.Value.of("Ada") })
+        row(.{ "id" => sql.Value.of_int(2), "name" => sql.Value.of("Bob") })
+    }
+    let find = db.prepare("SELECT id, name FROM items WHERE id >= :min") ! { assert(false) return }
+    assert((find.all_args(.{ sql.Value.of_int(1) }) ! { assert(false) return }).length == 2)
+    assert(isset(find.one_args(.{ sql.Value.of_int(1) }) ! { assert(false) return }))
+    assert((find.value_args(.{ sql.Value.of_int(1) }) ! { assert(false) return }).to_int() == 1)
+
+    let named_ids: Array[int] = .{}
+    let seen_named = find.each_row(.{ "min" => 1 }, fn(r: Map[sql.Value]) bool !sql.Error {
+        named_ids.append((r.get("id") !? sql.Value.null()).to_int())
+        return named_ids.length < 1
+    }) ! { assert(false) return }
+    assert(seen_named == 1)
+
+    let arg_ids: Array[int] = .{}
+    let seen_args = find.each_row_args(.{ sql.Value.of_int(1) }, fn(r: Map[sql.Value]) bool !sql.Error {
+        arg_ids.append((r.get("id") !? sql.Value.null()).to_int())
+        return true
+    }) ! { assert(false) return }
+    assert(seen_args == 2 && arg_ids.sum() == 3)
+
+    // Typed scans on Statement
+    let typed = find.all_to[StmtRow](.{ "min" => 1 }) ! { println(E.message) assert(false) return }
+    assert(typed.length == 2 && (typed.get(1) ! { assert(false) return }).name == "Bob")
+
+    let first_typed = find.one_to[StmtRow](.{ "min" => 1 }) ! { assert(false) return }
+    assert(isset(first_typed) && first_typed.id == 1)
+
+    let names: Array[String] = .{}
+    let streamed = find.each_to[StmtRow](.{ "min" => 1 }, fn(item: StmtRow) bool !sql.Error {
+        names.append(item.name)
+        return true
+    }) ! { assert(false) return }
+    assert(streamed == 2 && names.length == 2)
+
+    let typed_args = find.all_args_to[StmtRow](.{ sql.Value.of_int(1) }) ! { assert(false) return }
+    assert(typed_args.length == 2)
+    let one_args_t = find.one_args_to[StmtRow](.{ sql.Value.of_int(1) }) ! { assert(false) return }
+    assert(isset(one_args_t) && one_args_t.name == "Ada")
+    let streamed_args = find.each_args_to[StmtRow](.{ sql.Value.of_int(1) }, fn(item: StmtRow) bool !sql.Error {
+        return false
+    }) ! { assert(false) return }
+    assert(streamed_args == 1)
+}

@@ -79,3 +79,122 @@ test "Pool reports an opener that fails" {
     }
     assert(false)
 }
+
+test "Pool discard, double-put protection, idle_count, check_on_get, with, and close" {
+    let drivers: Array[FakeDriver] = .{}
+    let pool = sql.Pool.new(fn() sql.Db !sql.Error {
+        let d = fake()
+        drivers.append(d)
+        return fake_db(d)
+    }, 2, 2)
+
+    // Double-put and foreign-put protection
+    let c1 = pool.get() ! { assert(false) return }
+    assert(pool.size == 1 && pool.in_use == 1 && pool.idle_count == 0)
+    pool.put(c1)
+    assert(pool.size == 1 && pool.in_use == 0 && pool.idle_count == 1)
+    // Second put of same connection must be ignored
+    pool.put(c1)
+    assert(pool.size == 1 && pool.in_use == 0 && pool.idle_count == 1)
+    // Put of foreign connection must be ignored
+    pool.put(fake_db(fake()))
+    assert(pool.size == 1 && pool.in_use == 0 && pool.idle_count == 1)
+
+    // check_on_get evicts dead connections
+    pool.check_on_get = true
+    (drivers.get(0) ! { assert(false) return }).ping_ok = false
+    let c2 = pool.get() ! { assert(false) return }
+    assert(drivers.length == 2)
+    assert((drivers.get(0) ! { assert(false) return }).closed)
+    assert(pool.size == 1 && pool.in_use == 1)
+
+    // discard closes connection and frees slot
+    pool.discard(c2)
+    assert((drivers.get(1) ! { assert(false) return }).closed)
+    assert(pool.size == 0 && pool.in_use == 0 && pool.idle_count == 0)
+    // Second discard is a safe no-op
+    pool.discard(c2)
+    assert(pool.size == 0 && pool.in_use == 0)
+
+    // with() returns healthy connection on success or non-fatal error, discards on .closed/.connect
+    pool.check_on_get = false
+    pool.with(fn(db: sql.Db) !sql.Error {
+        db.exec("SELECT 1") !>
+    }) ! { assert(false) return }
+    assert(pool.size == 1 && pool.in_use == 0 && pool.idle_count == 1)
+
+    let saw_constraint = false
+    pool.with(fn(db: sql.Db) !sql.Error {
+        throw .constraint("dup", "23505", "")
+    }) ! { saw_constraint = E is .constraint }
+    assert(saw_constraint && pool.size == 1 && pool.idle_count == 1)
+
+    let saw_closed = false
+    pool.with(fn(db: sql.Db) !sql.Error {
+        throw .closed("conn died", "", "")
+    }) ! { saw_closed = E is .closed }
+    assert(saw_closed && pool.size == 0 && pool.idle_count == 0)
+
+    // close() shuts down pool, rejects new get() with .closed, and closes checked-out conn on put()
+    let held = pool.get() ! { assert(false) return }
+    let idle_one = pool.get() ! { assert(false) return }
+    pool.put(idle_one)
+    assert(pool.size == 2 && pool.in_use == 1 && pool.idle_count == 1)
+    pool.close()
+    assert(pool.closed && pool.idle_count == 0 && pool.size == 1)
+
+    let got_closed = false
+    pool.get() ! { got_closed = E is .closed }
+    assert(got_closed)
+
+    // Returning the last held connection closes it instead of keeping it idle
+    pool.put(held)
+    assert(pool.size == 0 && pool.in_use == 0 && pool.idle_count == 0)
+}
+
+test "Pool close wakes waiting coroutine and respects max_idle_ms / max_lifetime_ms / huge timeout" {
+    let opened: Array[FakeDriver] = .{}
+    let pool = sql.Pool.new(fn() sql.Db !sql.Error {
+        let d = fake()
+        opened.append(d)
+        return fake_db(d)
+    }, 1, 1)
+    pool.wait_timeout_ms = uint.$max // must not overflow deadline arithmetic
+
+    let held = pool.get() ! { assert(false) return }
+    let closer = co close_soon(pool)
+    let woken_closed = false
+    pool.get() ! { woken_closed = E is .closed }
+    await closer
+    assert(woken_closed)
+    pool.put(held)
+    assert(pool.size == 0)
+
+    // Idle & lifetime eviction
+    let opened2: Array[FakeDriver] = .{}
+    let pool2 = sql.Pool.new(fn() sql.Db !sql.Error {
+        let d = fake()
+        opened2.append(d)
+        return fake_db(d)
+    }, 2, 2)
+    pool2.max_idle_ms = 15
+    let db1 = pool2.get() ! { assert(false) return }
+    pool2.put(db1)
+    time.sleep_ms(30)
+    let db2 = pool2.get() ! { assert(false) return }
+    assert(opened2.length == 2)
+    pool2.put(db2)
+
+    pool2.max_idle_ms = 0
+    pool2.max_lifetime_ms = 15
+    time.sleep_ms(30)
+    let db3 = pool2.get() ! { assert(false) return }
+    assert(opened2.length == 3)
+    pool2.put(db3)
+    pool2.close()
+}
+
+fn close_soon(pool: sql.Pool) {
+    time.sleep_ms(20)
+    pool.close()
+}

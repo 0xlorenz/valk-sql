@@ -198,3 +198,206 @@ test "Error fields and string conversion" {
     assert(err.to_string() == "duplicate key")
     assert("%{err}" == "duplicate key")
 }
+
+test "Value predicates, constructors, equality, numeric auto conversions, and nullable convert" {
+    // Predicates
+    assert(sql.Value.null().is_null())
+    assert(sql.Value.of_bool(true).is_bool())
+    assert(sql.Value.of_int(7).is_int())
+    assert(sql.Value.of_float(1.5).is_float())
+    assert(sql.Value.of("hi").is_text())
+    assert(sql.Value.of_blob("ab").is_blob())
+    let lst = sql.Value.of_list(.{ sql.Value.of_int(1), sql.Value.of_int(2) })
+    assert(lst.is_list())
+
+    // of_blob_bytes from byte slice
+    let buf = ByteBuffer.new(4)
+    buf.write_byte(0x00)
+    buf.write_byte(0xFF)
+    buf.write_byte(0x41)
+    let blob = sql.Value.of_blob_bytes(buf.view())
+    assert(blob.is_blob())
+    assert(blob.text.length == 3 && blob.text[0] == 0x00 && blob.text[1] == 0xFF && blob.text[2] == 0x41)
+
+    // Equality ($eq)
+    assert(sql.Value.null() == sql.Value.null())
+    assert(sql.Value.of_int(5) == sql.Value.of_int(5))
+    assert(sql.Value.of_int(5) != sql.Value.of_int(6))
+    assert(sql.Value.of_int(5) != sql.Value.of("5"))
+    assert(sql.Value.of("abc") == sql.Value.of("abc"))
+    assert(sql.Value.of_bool(true) == sql.Value.of_bool(true))
+    assert(sql.Value.of_float(2.5) == sql.Value.of_float(2.5))
+    assert(lst == sql.Value.of_list(.{ sql.Value.of_int(1), sql.Value.of_int(2) }))
+    assert(lst != sql.Value.of_list(.{ sql.Value.of_int(1), sql.Value.of_int(3) }))
+    assert(lst != sql.Value.of_list(.{ sql.Value.of_int(1) }))
+
+    // Case-insensitive to_bool and NaN safety
+    assert(sql.Value.of("TRUE").to_bool())
+    assert(sql.Value.of("True").to_bool())
+    assert(sql.Value.of("YES").to_bool())
+    assert(sql.Value.of("On").to_bool())
+    assert(sql.Value.of("T").to_bool())
+    assert(!sql.Value.of("FALSE").to_bool())
+    assert(!sql.Value.of("no").to_bool())
+
+    // NaN / Inf safety in to_int and to_bool
+    let nan = 0.0 / 0.0
+    let inf = 1.0 / 0.0
+    let ninf = -1.0 / 0.0
+    assert(sql.Value.of_float(nan).to_int() == 0)
+    assert(!sql.Value.of_float(nan).to_bool())
+    assert(sql.Value.of_float(inf).to_int() == 0)
+    assert(sql.Value.of_float(ninf).to_int() == 0)
+    assert(sql.Value.of_float(1e30).to_int() == int.$max)
+    assert(sql.Value.of_float(-1e30).to_int() == int.$min)
+    assert(sql.Value.of("nan").to_int() == 0)
+    assert(sql.Value.of("inf").to_int() == 0)
+    assert(sql.Value.of("3.9").to_int() == 3)
+
+    // Sized numeric $auto conversions in map literals
+    let v_i8: i8 = -8
+    let v_i16: i16 = -16
+    let v_i32: i32 = -32
+    let v_u8: u8 = 8
+    let v_u16: u16 = 16
+    let v_u32: u32 = 32
+    let v_f32: f32 = 1.5
+    let m: Map[sql.Value] = .{
+        "i8" => v_i8
+        "i16" => v_i16
+        "i32" => v_i32
+        "u8" => v_u8
+        "u16" => v_u16
+        "u32" => v_u32
+        "f32" => v_f32
+    }
+    assert((m.get("i8") !? sql.Value.null()).to_int() == -8)
+    assert((m.get("i16") !? sql.Value.null()).to_int() == -16)
+    assert((m.get("i32") !? sql.Value.null()).to_int() == -32)
+    assert((m.get("u8") !? sql.Value.null()).to_int() == 8)
+    assert((m.get("u16") !? sql.Value.null()).to_int() == 16)
+    assert((m.get("u32") !? sql.Value.null()).to_int() == 32)
+    assert((m.get("f32") !? sql.Value.null()).to_float() == 1.5)
+
+    // sql.convert on nullable primitives and ?Value
+    let opt_val_set: ?sql.Value = sql.Value.of_int(9)
+    let opt_val_null: ?sql.Value = null
+    let opt_i32_set: ?i32 = -42
+    let opt_i32_null: ?i32 = null
+    let opt_u16_set: ?u16 = 100
+    let opt_bool_set: ?bool = true
+    let opt_bool_null: ?bool = null
+    let opt_f32_set: ?f32 = 2.5
+    let opt_str_set: ?String = "ok"
+    assert(sql.convert(opt_val_set).to_int() == 9)
+    assert(sql.convert(opt_val_null).is_null())
+    assert(sql.convert(opt_i32_set).to_int() == -42)
+    assert(sql.convert(opt_i32_null).is_null())
+    assert(sql.convert(opt_u16_set).to_int() == 100)
+    assert(sql.convert(opt_bool_set).to_bool())
+    assert(sql.convert(opt_bool_null).is_null())
+    assert(sql.convert(opt_f32_set).to_float() == 2.5)
+    assert(sql.convert(opt_str_set).to_string() == "ok")
+}
+
+test "Numeric colons, nested PG comments, MySQL # comments, and named_into" {
+    // Postgres array slices and numeric colons must NOT be corrupted
+    let slice_sql, slice_args = sql.named("SELECT arr[1:2], arr[1:2:3], :123, x:::text, :a::int FROM t WHERE id = :b", .{ "a" => 7, "b" => 9 }, sql.Dialect.postgres) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(slice_sql == "SELECT arr[1:2], arr[1:2:3], :123, x:::text, $1::int FROM t WHERE id = $2")
+    assert(slice_args.length == 2)
+    assert((slice_args.get(0) !? sql.Value.null()).to_int() == 7)
+    assert((slice_args.get(1) !? sql.Value.null()).to_int() == 9)
+
+    // Postgres nested block comments
+    let nested_pg, nested_args = sql.named("SELECT /* outer /* :inner */ still :outer */ :real FROM t", .{ "real" => 42 }, sql.Dialect.postgres) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(nested_pg == "SELECT /* outer /* :inner */ still :outer */ $1 FROM t")
+    assert(nested_args.length == 1)
+
+    // MySQL `#` line comments
+    let my_hash, my_args = sql.named("SELECT 1 # ignore :skip\n, :keep FROM t", .{ "keep" => 5 }, sql.Dialect.mysql) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(my_hash == "SELECT 1 # ignore :skip\n, ? FROM t")
+    assert(my_args.length == 1)
+
+    // Buffer-reusing named_into across multiple calls
+    let out = ByteBuffer.new(64)
+    let args = Array[sql.Value]{}
+    sql.named_into("SELECT :x, :y", .{ "x" => 1, "y" => "two" }, out, args, sql.Dialect.postgres) ! { assert(false) return }
+    assert(out.to_string() == "SELECT $1, $2")
+    assert(args.length == 2)
+
+    out.clear()
+    args.clear()
+    sql.named_into("SELECT 42", null, out, args, sql.Dialect.sqlite) ! { assert(false) return }
+    assert(out.to_string() == "SELECT 42" && args.length == 0)
+}
+
+test "Db statement cache does not poison on multi-list queries" {
+    let driver = fake()
+    let db = fake_db(driver)
+    let q = "SELECT * FROM t WHERE a IN (:a) AND b IN (:b)"
+
+    // First call: empty list (0 args) + 2-item list (2 args) => total args == 2 == placeholder count!
+    // Must NOT poison the cache.
+    db.all(q, .{ "a" => Array[int]{}, "b" => Array[int]{ 10, 20 } }) ! { println(E.message) assert(false) return }
+    assert((driver.statements.get(0) !? "") == "SELECT * FROM t WHERE a IN (NULL) AND b IN (?, ?)")
+
+    // Second call with scalar values must NOT reuse `IN (NULL) ... IN (?, ?)`
+    db.all(q, .{ "a" => 1, "b" => 2 }) ! { println(E.message) assert(false) return }
+    assert((driver.statements.get(1) !? "") == "SELECT * FROM t WHERE a IN (?) AND b IN (?)")
+    let a1 = driver.statement_args.get(1) !? .{}
+    assert(a1.length == 2 && (a1.get(0) !? sql.Value.null()).to_int() == 1 && (a1.get(1) !? sql.Value.null()).to_int() == 2)
+
+    // Third call with different list sizes
+    db.all(q, .{ "a" => Array[int]{ 3, 4, 5 }, "b" => Array[int]{ 6 } }) ! { println(E.message) assert(false) return }
+    assert((driver.statements.get(2) !? "") == "SELECT * FROM t WHERE a IN (?, ?, ?) AND b IN (?)")
+
+    // Immediate begin(true)
+    db.begin(true) ! { assert(false) return }
+    db.commit() ! { assert(false) return }
+    assert((driver.transactions.get(0) !? "") == "begin immediate")
+    assert((driver.transactions.get(1) !? "") == "commit")
+}
+
+test "Db raw positional fast paths" {
+    let driver = fake()
+    let db = fake_db(driver)
+
+    let changed = db.exec_raw("INSERT INTO t (a, b) VALUES (?, ?)", .{ sql.Value.of("x"), sql.Value.of_int(7) }) ! { assert(false) return }
+    assert(changed == 1)
+    assert((driver.statements.get(0) !? "") == "INSERT INTO t (a, b) VALUES (?, ?)")
+    assert((driver.statement_args.get(0) !? .{}).length == 2)
+
+    // Raw query ignores `:word` literals completely
+    db.exec_raw("SELECT ':not_a_param', :literal") ! { assert(false) return }
+    assert((driver.statements.get(1) !? "") == "SELECT ':not_a_param', :literal")
+
+    driver.answer = .{
+        row(.{ "id" => sql.Value.of_int(1), "name" => sql.Value.of("Ada") })
+        row(.{ "id" => sql.Value.of_int(2), "name" => sql.Value.of("Bob") })
+    }
+    let all = db.all_raw("SELECT * FROM t WHERE id > ?", .{ sql.Value.of_int(0) }) ! { assert(false) return }
+    assert(all.length == 2)
+    let one = db.one_raw("SELECT * FROM t WHERE id = ?", .{ sql.Value.of_int(1) }) ! { assert(false) return }
+    assert(isset(one))
+    let val = db.value_raw("SELECT id FROM t LIMIT 1") ! { assert(false) return }
+    assert(val.to_int() == 1)
+
+    let ids: Array[int] = .{}
+    let seen = db.each_row_raw("SELECT * FROM t", null, fn(r: Map[sql.Value]) bool !sql.Error {
+        ids.append((r.get("id") !? sql.Value.null()).to_int())
+        return true
+    }) ! { assert(false) return }
+    assert(seen == 2 && ids.sum() == 3)
+}

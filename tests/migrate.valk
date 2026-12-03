@@ -128,3 +128,58 @@ test "MySQL migrations keep backslash-escaped quotes together" {
     assert(driver.statements.contains("INSERT INTO t VALUES ('a\\';b')"))
     assert(driver.statements.contains("SELECT 1"))
 }
+
+test "Migrations bypass :name expansion, validate table name, tighten body split, support non-tx, and reject duplicates" {
+    // 1. DDL bypasses :name parsing (unquoted :word and Postgres arr[1:2] stay untouched)
+    let driver = fake()
+    driver.dialect_kind = sql.Dialect.postgres
+    let migrator = sql.Migrator.new(fake_db(driver))
+    migrator.add("0001-pg.sql", "CREATE VIEW v AS SELECT arr[1:2], :not_a_param FROM t;")
+    migrator.migrate() ! { println(E.message) assert(false) return }
+    assert(driver.statements.contains("CREATE VIEW v AS SELECT arr[1:2], :not_a_param FROM t"))
+
+    // 2. Column names `trigger` and `begin` inside CREATE TABLE do NOT swallow semicolons
+    let d2 = fake()
+    let m2 = sql.Migrator.new(fake_db(d2))
+    m2.add("0001-table.sql", "CREATE TABLE jobs (id INT, trigger TEXT, begin TEXT);\nSELECT 42;")
+    m2.migrate() ! { println(E.message) assert(false) return }
+    assert(d2.statements.contains("CREATE TABLE jobs (id INT, trigger TEXT, begin TEXT)"))
+    assert(d2.statements.contains("SELECT 42"))
+
+    // 3. MySQL `#` line comments in migrations
+    let d3 = fake()
+    d3.dialect_kind = sql.Dialect.mysql
+    let m3 = sql.Migrator.new(fake_db(d3))
+    m3.add("0001-my.sql", "# a comment with ; inside\nCREATE TABLE t (id INT);")
+    m3.migrate() ! { println(E.message) assert(false) return }
+    assert(d3.statements.contains("CREATE TABLE t (id INT)"))
+
+    // 4. Non-transactional migrations run without begin/commit
+    let d4 = fake()
+    d4.dialect_kind = sql.Dialect.postgres
+    let m4 = sql.Migrator.new(fake_db(d4))
+    m4.add_no_transaction("0001-concurrent.sql", "CREATE INDEX CONCURRENTLY idx_u ON users (email);")
+    let ran4 = m4.migrate() ! { println(E.message) assert(false) return }
+    assert(ran4.length == 1)
+    assert(d4.transactions.length == 0)
+    assert(d4.statements.contains("CREATE INDEX CONCURRENTLY idx_u ON users (email)"))
+
+    // 5. Invalid migration table name is rejected
+    let d5 = fake()
+    let m5 = sql.Migrator.new(fake_db(d5), "schema_migrations; DROP TABLE users; --")
+    let bad_table = false
+    m5.migrate() ! { bad_table = E is .syntax }
+    assert(bad_table && d5.statements.length == 0)
+
+    // 6. Duplicate migration names are rejected in pending() and migrate()
+    let d6 = fake()
+    let m6 = sql.Migrator.new(fake_db(d6))
+    m6.add("0001-dup.sql", "SELECT 1;")
+    m6.add("0001-dup.sql", "SELECT 2;")
+    let dup_pending = false
+    m6.pending() ! { dup_pending = E is .error && E.message.contains("Duplicate") }
+    assert(dup_pending)
+    let dup_migrate = false
+    m6.migrate() ! { dup_migrate = E is .error && E.message.contains("Duplicate") }
+    assert(dup_migrate && d6.statements.length == 0)
+}

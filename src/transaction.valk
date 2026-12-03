@@ -21,29 +21,112 @@
     + db: Db
     /// Whether the transaction is still open: neither committed nor rolled back.
     ~ open: bool (true)
+    - savepoint_seq: uint (0)
+
+    /// Which database is on the other end.
+    + get dialect: Dialect {
+        return this.db.dialect
+    }
+
+    - fn ensure_open() !Error {
+        if !this.open : throw .closed("This transaction is already closed", "", "")
+    }
 
     /// Runs a statement that reads no rows, and returns how many rows it changed.
     + fn exec(statement: String, values: ?Map[Value] (null)) uint !Error {
+        this.ensure_open() !>
         return this.db.exec(statement, values) !>
     }
     /// Runs a statement and returns its rows, to be read one at a time.
     + fn query(statement: String, values: ?Map[Value] (null)) Rows !Error {
+        this.ensure_open() !>
         return this.db.query(statement, values) !>
     }
     /// Runs a statement and returns every row.
     + fn all(statement: String, values: ?Map[Value] (null)) Array[Map[Value]] !Error {
+        this.ensure_open() !>
         return this.db.all(statement, values) !>
     }
     /// Runs a statement and returns its first row, or null.
     + fn one(statement: String, values: ?Map[Value] (null)) ?Map[Value] !Error {
+        this.ensure_open() !>
         return this.db.one(statement, values) !>
     }
     /// Runs a statement that answers with one value, and returns it.
     + fn value(statement: String, values: ?Map[Value] (null)) Value !Error {
+        this.ensure_open() !>
         return this.db.value(statement, values) !>
     }
+    /// Streams rows one at a time, reusing one row map, stopping early when `handler` returns false.
+    + fn each_row(statement: String, values: ?Map[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+        this.ensure_open() !>
+        return this.db.each_row(statement, values, handler) !>
+    }
+    /// Runs a statement and streams every row directly into `T`.
+    + fn all_to[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
+        this.ensure_open() !>
+        return this.db.all_to[T](statement, values, bool_columns) !>
+    }
+    /// Runs a statement and scans its first row into `T`, or null.
+    + fn one_to[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
+        this.ensure_open() !>
+        return this.db.one_to[T](statement, values, bool_columns) !>
+    }
+    /// Streams rows one at a time directly into `T`.
+    + fn each_to[T](statement: String, values: ?Map[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+        this.ensure_open() !>
+        return this.db.each_to[T](statement, values, handler, bool_columns) !>
+    }
+
+    /// High-performance fast path: runs a statement with positional `args`.
+    + fn exec_raw(statement: String, args: ?Array[Value] (null)) uint !Error {
+        this.ensure_open() !>
+        return this.db.exec_raw(statement, args) !>
+    }
+    /// High-performance fast path: runs a statement with positional `args` and returns `Rows`.
+    + fn query_raw(statement: String, args: ?Array[Value] (null)) Rows !Error {
+        this.ensure_open() !>
+        return this.db.query_raw(statement, args) !>
+    }
+    /// High-performance fast path: runs a statement with positional `args` and returns every row.
+    + fn all_raw(statement: String, args: ?Array[Value] (null)) Array[Map[Value]] !Error {
+        this.ensure_open() !>
+        return this.db.all_raw(statement, args) !>
+    }
+    /// High-performance fast path: runs a statement with positional `args` and returns its first row.
+    + fn one_raw(statement: String, args: ?Array[Value] (null)) ?Map[Value] !Error {
+        this.ensure_open() !>
+        return this.db.one_raw(statement, args) !>
+    }
+    /// High-performance fast path: runs a statement with positional `args` and returns its first value.
+    + fn value_raw(statement: String, args: ?Array[Value] (null)) Value !Error {
+        this.ensure_open() !>
+        return this.db.value_raw(statement, args) !>
+    }
+    /// High-performance fast path: streams rows of a positional statement one at a time.
+    + fn each_row_raw(statement: String, args: ?Array[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+        this.ensure_open() !>
+        return this.db.each_row_raw(statement, args, handler) !>
+    }
+    /// High-performance fast path: streams every row of a positional statement directly into `T`.
+    + fn all_raw_to[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
+        this.ensure_open() !>
+        return this.db.all_raw_to[T](statement, args, bool_columns) !>
+    }
+    /// High-performance fast path: scans the first row of a positional statement directly into `T`.
+    + fn one_raw_to[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
+        this.ensure_open() !>
+        return this.db.one_raw_to[T](statement, args, bool_columns) !>
+    }
+    /// High-performance fast path: streams rows of a positional statement into `T`.
+    + fn each_raw_to[T](statement: String, args: ?Array[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+        this.ensure_open() !>
+        return this.db.each_raw_to[T](statement, args, handler, bool_columns) !>
+    }
+
     /// Reads the placeholders of a statement once, to run it many times; see `Db.prepare`.
     + fn prepare(statement: String) Statement !Error {
+        this.ensure_open() !>
         return this.db.prepare(statement) !>
     }
     /// The id the last insert wrote, where the database has one.
@@ -51,21 +134,56 @@
         return this.db.last_insert_id()
     }
 
+    /// Creates a named savepoint inside this transaction (supported by SQLite, Postgres, and MySQL).
+    + fn savepoint(name: String) !Error {
+        this.ensure_open() !>
+        check_savepoint_name(name) !>
+        this.db.driver.exec("SAVEPOINT " + name, no_values) !>
+    }
+    /// Releases a named savepoint, keeping its changes as part of the enclosing transaction.
+    + fn release(name: String) !Error {
+        this.ensure_open() !>
+        check_savepoint_name(name) !>
+        this.db.driver.exec("RELEASE SAVEPOINT " + name, no_values) !>
+    }
+    /// Rolls back all changes made since the named savepoint without closing the transaction.
+    + fn rollback_to(name: String) !Error {
+        this.ensure_open() !>
+        check_savepoint_name(name) !>
+        this.db.driver.exec("ROLLBACK TO SAVEPOINT " + name, no_values) !>
+    }
+    /// Runs `work` inside a nested savepoint: releases it on return, or rolls back to it on error.
+    + fn transaction(work: fn(Tx)(!Error)) !Error {
+        this.ensure_open() !>
+        this.savepoint_seq++
+        let sp = "sp_" + this.savepoint_seq
+        this.savepoint(sp) !>
+        work(this) ! {
+            this.rollback_to(sp) _
+            this.release(sp) _
+            throw E
+        }
+        this.release(sp) ! {
+            this.rollback_to(sp) _
+            throw E
+        }
+    }
+
     /// Starts a `SELECT` on this transaction.
     + fn select(columns: String ("*")) Query {
-        return this.db.select(columns)
+        return Query.select(columns).on_tx(this)
     }
     /// Starts an `INSERT INTO` on this transaction.
     + fn insert_into(table: String) Query {
-        return this.db.insert_into(table)
+        return Query.insert_into(table).on_tx(this)
     }
     /// Starts an `UPDATE` on this transaction.
     + fn update(table: String) Query {
-        return this.db.update(table)
+        return Query.update(table).on_tx(this)
     }
     /// Starts a `DELETE FROM` on this transaction.
     + fn delete_from(table: String) Query {
-        return this.db.delete_from(table)
+        return Query.delete_from(table).on_tx(this)
     }
 
     /// Commits the work. The transaction is closed afterwards.
@@ -102,5 +220,18 @@ extend Db {
     + fn begin_transaction(immediate: bool (false)) Tx !Error {
         this.begin(immediate) !>
         return Tx { db: this }
+    }
+}
+
+fn check_savepoint_name(name: String) !Error {
+    if name.length == 0 || !is_ident_start(name[0]) {
+        throw .syntax("Invalid savepoint name '" + name + "'", "", "")
+    }
+    let i: uint = 1
+    while i < name.length {
+        if !is_word_byte(name[i]) {
+            throw .syntax("Invalid savepoint name '" + name + "'", "", "")
+        }
+        i++
     }
 }

@@ -282,3 +282,188 @@ test "row_to and values_of special column types and json tag coexistence" {
     assert((as_sql.get("full_name") !? sql.Value.null()).to_string() == "Ada")
     assert((as_sql.get("password_hash") !? sql.Value.null()).to_string() == "top-secret")
 }
+
+enum ScanRole : int {
+    guest (0)
+    member (1)
+    admin (2)
+}
+
+struct CustomSqlType {
+    code: int (0)
+
+    + fn to_sql_value() sql.Value {
+        return sql.Value.of_int(this.code * 10)
+    }
+
+    + fn to_json_string() String {
+        return "should-not-be-used-for-sql"
+    }
+
+    + static fn from_sql_value(value: sql.Value) CustomSqlType !sql.Error {
+        if !value.is_int() : throw .error("expected int", "", "")
+        return CustomSqlType { code: value.int_value / 10 }
+    }
+}
+
+class NumericAndNullableRow {
+    a_i8: i8
+    a_i16: i16
+    a_i32: i32
+    a_u8: u8
+    a_u16: u16
+    a_u32: u32
+    a_f32: f32
+    a_f64: f64
+    role: ScanRole
+    custom: CustomSqlType
+    opt_with_default: ?String ("fallback")
+}
+
+test "Direct numeric scanning, custom to_sql_value/from_sql_value, nullable defaults, streaming Db *_to, and row_to_json_value" {
+    let r = row(.{
+        "a_i8" => sql.Value.of_int(-100)
+        "a_i16" => sql.Value.of_int(-30000)
+        "a_i32" => sql.Value.of_int(100000)
+        "a_u8" => sql.Value.of_int(200)
+        "a_u16" => sql.Value.of_int(60000)
+        "a_u32" => sql.Value.of_float(42.0) // whole float -> int
+        "a_f32" => sql.Value.of_float(1.5)
+        "a_f64" => sql.Value.of_int(7) // int -> float
+        "role" => sql.Value.of_int(2)
+        "custom" => sql.Value.of_int(50)
+        "opt_with_default" => sql.Value.null() // DB NULL on nullable with default MUST be null, not "fallback"
+    })
+    let parsed = sql.row_to[NumericAndNullableRow](r) ! { println(E.message) assert(false) return }
+    assert(parsed.a_i8 == -100)
+    assert(parsed.a_i16 == -30000)
+    assert(parsed.a_i32 == 100000)
+    assert(parsed.a_u8 == 200)
+    assert(parsed.a_u16 == 60000)
+    assert(parsed.a_u32 == 42)
+    assert(parsed.a_f32 == 1.5)
+    assert(parsed.a_f64 == 7.0)
+    assert(parsed.role == ScanRole.admin)
+    assert(parsed.custom.code == 5)
+    assert(!isset(parsed.opt_with_default))
+
+    // Missing column on nullable field with explicit default uses the default
+    let r_missing = row(.{
+        "a_i8" => sql.Value.of_int(1)
+        "a_i16" => sql.Value.of_int(2)
+        "a_i32" => sql.Value.of_int(3)
+        "a_u8" => sql.Value.of_int(4)
+        "a_u16" => sql.Value.of_int(5)
+        "a_u32" => sql.Value.of_int(6)
+        "a_f32" => sql.Value.of_float(1.0)
+        "a_f64" => sql.Value.of_float(2.0)
+        "role" => sql.Value.of_int(0)
+        "custom" => sql.Value.of_int(30)
+    })
+    let parsed_missing = sql.row_to[NumericAndNullableRow](r_missing) ! { println(E.message) assert(false) return }
+    assert((parsed_missing.opt_with_default ?? "") == "fallback")
+
+    // values_of uses to_sql_value() before to_json_string()
+    let extracted = sql.values_of(parsed)
+    let custom_val = extracted.get("custom") !? sql.Value.null()
+    assert(custom_val.is_int() && custom_val.int_value == 50)
+
+    // Actionable error messages: out-of-range i8, negative u8, f32 overflow, missing column, unexpected NULL
+    let bad_i8 = row(.{
+        "a_i8" => sql.Value.of_int(500)
+        "a_i16" => sql.Value.of_int(0)
+        "a_i32" => sql.Value.of_int(0)
+        "a_u8" => sql.Value.of_int(0)
+        "a_u16" => sql.Value.of_int(0)
+        "a_u32" => sql.Value.of_int(0)
+        "a_f32" => sql.Value.of_float(0.0)
+        "a_f64" => sql.Value.of_float(0.0)
+        "role" => sql.Value.of_int(0)
+        "custom" => sql.Value.of_int(10)
+    })
+    let err_msg = ""
+    sql.row_to[NumericAndNullableRow](bad_i8) ! { err_msg = E.message }
+    assert(err_msg.contains("a_i8") && err_msg.contains("out of range"))
+
+    let bad_u8 = row(.{
+        "a_i8" => sql.Value.of_int(0)
+        "a_i16" => sql.Value.of_int(0)
+        "a_i32" => sql.Value.of_int(0)
+        "a_u8" => sql.Value.of_int(-1)
+        "a_u16" => sql.Value.of_int(0)
+        "a_u32" => sql.Value.of_int(0)
+        "a_f32" => sql.Value.of_float(0.0)
+        "a_f64" => sql.Value.of_float(0.0)
+        "role" => sql.Value.of_int(0)
+        "custom" => sql.Value.of_int(10)
+    })
+    err_msg = ""
+    sql.row_to[NumericAndNullableRow](bad_u8) ! { err_msg = E.message }
+    assert(err_msg.contains("a_u8") && err_msg.contains("negative"))
+
+    let bad_f32 = row(.{
+        "a_i8" => sql.Value.of_int(0)
+        "a_i16" => sql.Value.of_int(0)
+        "a_i32" => sql.Value.of_int(0)
+        "a_u8" => sql.Value.of_int(0)
+        "a_u16" => sql.Value.of_int(0)
+        "a_u32" => sql.Value.of_int(0)
+        "a_f32" => sql.Value.of_float(1e300)
+        "a_f64" => sql.Value.of_float(0.0)
+        "role" => sql.Value.of_int(0)
+        "custom" => sql.Value.of_int(10)
+    })
+    err_msg = ""
+    sql.row_to[NumericAndNullableRow](bad_f32) ! { err_msg = E.message }
+    assert(err_msg.contains("a_f32") && err_msg.contains("overflows f32"))
+
+    let bad_null = row(.{ "pos_x" => sql.Value.null(), "pos_y" => sql.Value.of_int(1) })
+    err_msg = ""
+    sql.row_to[PointRow](bad_null) ! { err_msg = E.message }
+    assert(err_msg.contains("field 'x'") && err_msg.contains("column 'pos_x'") && err_msg.contains("NULL"))
+
+    let missing_col = row(.{ "pos_x" => sql.Value.of_int(1) })
+    err_msg = ""
+    sql.row_to[PointRow](missing_col) ! { err_msg = E.message }
+    assert(err_msg.contains("field 'y'") && err_msg.contains("column 'pos_y'") && err_msg.contains("missing"))
+
+    // Streaming Db.all_to / one_to / each_to / *_raw_to
+    let driver = fake()
+    let db = fake_db(driver)
+    driver.answer = .{
+        row(.{ "pos_x" => sql.Value.of_int(1), "pos_y" => sql.Value.of_int(2) })
+        row(.{ "pos_x" => sql.Value.of_int(3), "pos_y" => sql.Value.of_int(4) })
+    }
+    let pts = db.all_to[PointRow]("SELECT pos_x, pos_y FROM points") ! { println(E.message) assert(false) return }
+    assert(pts.length == 2 && (pts.get(1) ! { assert(false) return }).x == 3)
+    let first_pt = db.one_to[PointRow]("SELECT pos_x, pos_y FROM points") ! { assert(false) return }
+    assert(isset(first_pt) && first_pt.y == 2)
+    let xs: Array[int] = .{}
+    let seen = db.each_to[PointRow]("SELECT pos_x, pos_y FROM points", null, fn(p: PointRow) bool !sql.Error {
+        xs.append(p.x)
+        return true
+    }) ! { assert(false) return }
+    assert(seen == 2 && xs.sum() == 4)
+
+    let raw_pts = db.all_raw_to[PointRow]("SELECT pos_x, pos_y FROM points") ! { assert(false) return }
+    assert(raw_pts.length == 2)
+    let raw_one = db.one_raw_to[PointRow]("SELECT pos_x, pos_y FROM points") ! { assert(false) return }
+    assert(isset(raw_one) && raw_one.x == 1)
+    let raw_seen = db.each_raw_to[PointRow]("SELECT pos_x, pos_y FROM points", null, fn(p: PointRow) bool !sql.Error {
+        return false
+    }) ! { assert(false) return }
+    assert(raw_seen == 1)
+
+    // row_to_json_value
+    let jrow = row(.{
+        "id" => sql.Value.of_int(7)
+        "name" => sql.Value.of("Ada")
+        "flag" => sql.Value.of("YES")
+        "empty" => sql.Value.null()
+    })
+    let jdoc = sql.row_to_json_value(jrow, .{ "flag" })
+    assert(jdoc["id"].int == 7)
+    assert(jdoc["name"].string == "Ada")
+    assert(jdoc["flag"].is_bool && jdoc["flag"].bool)
+    assert(jdoc["empty"].is_null)
+}

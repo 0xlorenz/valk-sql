@@ -5,7 +5,7 @@ One API over the SQL databases [Valk](https://valk-lang.dev) speaks: SQLite, MyS
 Postgres. It holds what every program writes again otherwise — a connection pool, migrations, a
 query builder, rows read into your own classes — and the driver packages plug into it.
 
-Requires Valk 0.8.10 or newer. Install it together with the driver for your database.
+Requires Valk 0.9.1 or newer. Install it together with the driver for your database.
 
 ## Install
 
@@ -54,17 +54,18 @@ smooths over; SQL that is special to one database still is.
 A row is a `Map[sql.Value]`:
 
 ```rust
-value.is_null()
+value.is_null()             // plus is_bool, is_int, is_float, is_text, is_blob, is_list
 value.to_string()           // numbers are formatted, NULL is ""
 value.to_string_or_null()   // null for NULL
 value.to_int()
 value.to_float()
-value.to_bool()
+value.to_bool()             // case-insensitive "true", "yes", "on", "t", "1", or non-zero number
 value.to_json()
+value == other              // value equality
 ```
 
-Numbers, text, bools, JSON values and arrays of them turn into values by themselves. A blob is
-made with `sql.Value.of_blob`, and `sql.convert(x)` converts whatever a variable holds.
+Numbers (including sized `i8`/`i16`/`i32`/`u8`/`u16`/`u32`/`f32`), text, bools, JSON values and arrays of them turn into values by themselves. A blob is
+made with `sql.Value.of_blob` or `sql.Value.of_blob_bytes(slice)`, a list with `sql.Value.of_list`, and `sql.convert(x)` converts whatever a variable (including nullables) holds.
 
 ## Values by name
 
@@ -84,9 +85,10 @@ An empty list becomes `NULL`, so `IN (:ids)` matches nothing and `NOT IN (:ids)`
 either. Text in quotes (with MySQL's backslash escapes) and Postgres casts such as `::int` are left alone, and a `?` of your own,
 such as the Postgres JSON operator, stays what it is. A name without a value throws `syntax`.
 `sql.named(statement, values, dialect)` does the conversion by itself, for code that passes the
-statement on.
+statement on, and `sql.named_into(statement, values, out, args, dialect)` appends into a reusable
+`ByteBuffer` and `Array[Value]`.
 
-## Prepared statements
+## Prepared statements and fast paths
 
 A statement that runs many times can be prepared once: its placeholders are read once, and the
 driver gets the same text every time, which SQLite and Postgres keep prepared on the connection.
@@ -101,9 +103,22 @@ let find = db.prepare("SELECT * FROM users WHERE id = :id") ! panic("%{E.message
 let user = find.one(.{ "id" => 7 }) ! panic("%{E.message}")
 ```
 
-A statement has `exec`, `query`, `all`, `one` and `value`, like the database. Every name needs a
-value, and a list cannot be bound to a prepared statement. The drivers have prepared statements
-of their own as well, which skip more work but are not portable.
+A statement has `exec`, `query`, `all`, `one`, `value`, `each_row`, and streaming typed scans
+(`all_to[T]`, `one_to[T]`, `each_to[T]`), like the database. Every name needs a value, and a list
+cannot be bound to a prepared statement.
+
+For hot paths that want zero map or placeholder-scan overhead, every layer provides safe
+positional / buffer-reusing APIs alongside the named ones:
+
+- **`Db` & `Tx` positional fast paths**: `exec_raw`, `query_raw`, `all_raw`, `one_raw`,
+  `value_raw`, `each_row_raw`, `all_raw_to[T]`, `one_raw_to[T]`, and `each_raw_to[T]` take
+  driver placeholders (`?` or `$1`) and `Array[sql.Value]` directly.
+- **`Statement` positional & batch fast paths**: `exec_args`, `query_args`, `all_args`,
+  `one_args`, `value_args`, `each_row_args`, `all_args_to[T]`, `one_args_to[T]`, `each_args_to[T]`,
+  plus `exec_many(rows)` and `exec_many_args(rows)` for batched execution reusing a single
+  argument buffer.
+- **Buffer-reusing builders**: `sql.named_into(...)`, `query.to_sql_args(dialect)` (single-pass
+  SQL + args), and `query.build_into(out, args, dialect)`.
 
 ## The query builder
 
@@ -176,14 +191,16 @@ query.or_where_group(fn(w: sql.Conditions) {
 ```
 
 Inside a group the methods are `where`, `or_where`, `where_raw`, `or_where_raw`, `group`,
-`or_group`, `where_in`, `where_not_in`, `where_null`, `or_where_null`, `where_not_null` and
-`or_where_not_null`. Values come out in the order the placeholders take them, however deep the
-nesting goes, and `HAVING` mixes the same way with `having`, `or_having`, `having_raw` and
-`having_group`.
+`or_group`, `where_in`, `or_where_in`, `where_not_in`, `or_where_not_in`, `where_between`,
+`or_where_between`, `where_not_between`, `or_where_not_between`, `where_null`, `or_where_null`,
+`where_not_null` and `or_where_not_null`. Values come out in the order the placeholders take them,
+however deep the nesting goes, and `HAVING` mixes the same way with `having`, `or_having`,
+`having_raw`, `or_having_raw`, `having_group` and `or_having_group`.
 
-`run()` is for writes, `all()`, `one()` and `value()` for reads, and `to_sql(dialect)` returns
-the statement without running it, which is what makes the builder easy to test. Writes are built
-the same way:
+`run()` is for writes, `all()`, `one()`, `value()`, `exists()`, `query()`, `each_row()`,
+`all_to[T]()`, `one_to[T]()` and `each_to[T]()` for reads, `clone()` copies a base query
+independently, and `to_sql(dialect)` / `to_sql_args(dialect)` / `build_into(out, args, dialect)`
+build the statement without running it. Writes are built the same way:
 
 ```rust
 db.insert_into("users")
@@ -204,10 +221,16 @@ db.delete_from("users")
 ## Joins, pages and upserts
 
 ```rust
-query.join_on("posts", "posts.user_id = users.id")     // JOIN posts ON ...
-query.left_join("teams", "teams.id = users.team_id")   // LEFT JOIN teams ON ...
-query.page(2, 20)                                      // LIMIT 20 OFFSET 20, counting from page 1
-let total = query.count() ! panic("%{E.message}")      // the same query as a count(*)
+query.distinct()                                        // SELECT DISTINCT
+query.join_on("posts", "posts.user_id = users.id")      // JOIN posts ON ...
+query.left_join("teams", "teams.id = users.team_id")    // LEFT JOIN teams ON ...
+query.right_join("orgs", "orgs.id = users.org_id")      // RIGHT JOIN orgs ON ...
+query.cross_join("roles")                               // CROSS JOIN roles
+query.where_between("age", 18, 65)                      // age BETWEEN ? AND ?
+query.for_update()                                      // FOR UPDATE (or for_share())
+query.page(2, 20)                                       // LIMIT 20 OFFSET 20, counting from page 1
+let total = query.count() ! panic("%{E.message}")       // the same query as a count(*)
+let any = query.exists() ! panic("%{E.message}")        // fast SELECT 1 ... LIMIT 1
 ```
 
 `count` runs the query the caller built — its table, joins and conditions — without the order,
@@ -228,8 +251,10 @@ db.insert_into("counters")
 //                   ON DUPLICATE KEY UPDATE n = VALUES(n)
 ```
 
-`on_conflict_nothing` keeps the row that is already there. The columns that decide what a clash
-is are what SQLite and Postgres need; MySQL works that out from its own indexes and ignores them.
+`on_conflict_nothing` keeps the row that is already there. Pass `use_ignore: true`
+(`on_conflict_nothing(null, true)`) to emit `INSERT IGNORE INTO ...` on MySQL instead of
+`ON DUPLICATE KEY UPDATE col = col`. The columns that decide what a clash is are what SQLite and
+Postgres need; MySQL works that out from its own indexes and ignores them.
 
 ## Walking a large result
 
@@ -287,8 +312,14 @@ class User {
     cached: String ("") $tag(sql: "-")
 }
 
-let users = sql.rows_to[User](db.all("SELECT id, full_name, nickname, is_active FROM users") ! panic("%{E.message}")) ! panic("%{E.message}")
+let users = db.all_to[User]("SELECT id, full_name, nickname, is_active FROM users") ! panic("%{E.message}")
+let first = db.one_to[User]("SELECT id, full_name, nickname, is_active FROM users WHERE id = :id", .{ "id" => 1 }) ! panic("%{E.message}")
 ```
+
+`all_to[T]`, `one_to[T]`, and `each_to[T]` (available on `Db`, `Tx`, `Statement`, and `Query`)
+stream rows directly into `T` reusing a single row map and scanning numeric fields directly
+without intermediate `json.Value` allocations. `sql.row_to[T](row)` and `sql.rows_to[T](rows)`
+are also available when you already have `Map[Value]` rows.
 
 Fields are matched by name unless overridden with `$tag(sql: "col_name")`. Use `$tag(sql: "-")` to
 skip a field (keeping its default value on scan) and `$tag(omitempty)` to omit zero, empty, or
@@ -297,9 +328,9 @@ tags are independent of `json` tags: if no `sql` tag is present, the field name 
 
 Boolean fields accept both Postgres booleans and SQLite/MySQL `0`/`1` integers automatically; pass
 `bool_columns` (e.g. `sql.rows_to[User](rows, .{ "is_active" })`) when a column stores text
-booleans such as `"true"` or `"yes"`. Custom types implementing `to_json_string()` /
-`from_json_value_auto` (such as `uuid.Uuid`, `uuid.Ulid`, and `decimal.Decimal`) and nested JSON
-columns are converted automatically.
+booleans such as `"true"` or `"yes"`. Custom types implementing `to_sql_value()` / `from_sql_value`,
+or `to_json_string()` / `from_json_value_auto` (such as `uuid.Uuid`, `uuid.Ulid`, and `decimal.Decimal`),
+and nested JSON columns are converted automatically.
 
 `sql.values_of(record)` converts a class or struct back into a `Map[sql.Value]` respecting the
 same `$tag(sql: ...)`, `$tag(sql: "-")`, and `$tag(omitempty)` tags:
@@ -337,7 +368,10 @@ tx.exec("UPDATE accounts SET balance = balance + :amount WHERE id = :id", .{ "am
 tx.commit() !>
 ```
 
-A `Tx` takes the same statements and builders as a `Db`. The plain `begin`, `commit` and
+A `Tx` takes the same statements, streaming helpers, and builders as a `Db`, rejects use after
+`commit`/`rollback`/`close` with `.closed`, and supports nested savepoints via
+`tx.savepoint(name)`, `tx.release(name)`, `tx.rollback_to(name)`, and composable
+`tx.transaction(fn(inner: sql.Tx) !sql.Error { ... })`. The plain `begin`, `commit` and
 `rollback` are there as well, for a transaction that is handed around by something else.
 
 ## Migrations
@@ -351,9 +385,11 @@ each done as name : println("ran " + name)
 
 `#embed_dir` puts the files inside the program, so no directory has to exist where it runs. They
 run in the order of their names (`0001-users.sql`, `0002-posts.sql`, ...), each in a
-transaction, and the names that ran are kept in a `schema_migrations` table so a second run does
-nothing. `pending()` says what a run would do. A file is split into statements on `;`, except
-inside text, comments, `$$` bodies and the `BEGIN ... END` of a trigger or procedure.
+transaction by default (use `add_no_transaction(name, sql)` for statements such as Postgres
+`CREATE INDEX CONCURRENTLY` or SQLite `PRAGMA foreign_keys = OFF`), and the names that ran are
+kept in a `schema_migrations` table so a second run does nothing. `pending()` says what a run
+would do. A file is split into statements on `;`, except inside text, comments, `$$` bodies and
+the `BEGIN ... END` of a trigger or procedure, and runs raw without `:name` placeholder expansion.
 
 ## Pools
 
@@ -370,8 +406,11 @@ fn handler(req: http.Request) http.Response {
 ```
 
 A pool belongs to one thread, like the connections in it, so a server gives every worker thread
-its own through a `global`. `get` waits when the pool is at `max_connections` and everything is
-handed out, and the wait yields to the other coroutines on the thread.
+its own through a `global`. `get` suspends on a waker when the pool is at `max_connections` and
+wakes immediately when a connection returns. Use `pool.with(work)` for automatic borrow/return
+(discarding broken `.closed`/`.connect` connections), `pool.discard(db)` to drop a broken
+connection, `pool.close()` for graceful shutdown, and `max_idle_ms` / `max_lifetime_ms` to retire
+aging connections without per-checkout ping overhead.
 
 ## Errors
 

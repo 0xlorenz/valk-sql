@@ -7,14 +7,19 @@ use valk.time
     + name: String
     /// The statements, separated by `;`.
     + sql: String
+    /// Whether to wrap this migration in a transaction (true by default). Set to false for
+    /// statements that cannot run inside a transaction, such as Postgres `CREATE INDEX CONCURRENTLY`
+    /// or `ALTER TYPE ... ADD VALUE`.
+    + transactional: bool (true)
 }
 
 /// Runs the migrations a database still needs, and remembers which it has run.
 ///
 /// The names that ran are kept in a table (`schema_migrations` by default), so running the
-/// migrator again only runs what is new. Every migration runs inside a transaction, so one that
-/// fails halfway leaves nothing behind on a database with transactional DDL (SQLite and
-/// Postgres; MySQL commits each schema change on its own).
+/// migrator again only runs what is new. Every migration runs inside a transaction by default,
+/// so one that fails halfway leaves nothing behind on a database with transactional DDL (SQLite
+/// and Postgres; MySQL commits each schema change on its own). Use `add_no_transaction` for
+/// statements that cannot run inside a transaction.
 ///
 /// ```valk
 /// let migrator = sql.Migrator.new(db)
@@ -35,10 +40,16 @@ use valk.time
         return Migrator { db: db, table: table }
     }
 
-    /// Adds one migration.
-    + fn add(name: String, sql: String) SELF {
-        this.migrations.append(Migration { name: name, sql: sql })
+    /// Adds one migration. Set `transactional` to false to run outside a transaction.
+    + fn add(name: String, sql: String, transactional: bool (true)) SELF {
+        this.migrations.append(Migration { name: name, sql: sql, transactional: transactional })
         return this
+    }
+
+    /// Adds one migration that runs outside a transaction (e.g. Postgres `CREATE INDEX CONCURRENTLY`
+    /// or SQLite `PRAGMA foreign_keys = OFF`).
+    + fn add_no_transaction(name: String, sql: String) SELF {
+        return this.add(name, sql, false)
     }
 
     /// Adds every file of a map of name to contents, sorted by name.
@@ -59,8 +70,9 @@ use valk.time
 
     /// Returns the names that have run, oldest first.
     + fn applied() Array[String] !Error {
-        this.ensure_table() !>
-        let rows = this.db.all("SELECT name FROM " + this.table + " ORDER BY name") !>
+        let table = this.table_name() !>
+        this.ensure_table(table) !>
+        let rows = this.db.all_raw("SELECT name FROM " + table + " ORDER BY name") !>
         let names: Array[String] = .{}
         each rows as row {
             names.append((row.get("name") !? Value.null()).to_string())
@@ -70,10 +82,11 @@ use valk.time
 
     /// Returns the migrations that have not run yet, in the order they would run.
     + fn pending() Array[String] !Error {
-        let done = this.applied() !>
+        this.check_duplicates() !>
+        let done = this.applied_set() !>
         let names: Array[String] = .{}
         each this.in_order() as migration {
-            if done.contains(migration.name) : continue
+            if done.has(migration.name) : continue
             names.append(migration.name)
         }
         return names
@@ -83,14 +96,40 @@ use valk.time
     ///
     /// A migration that fails stops the run and throws; the ones before it stay applied.
     + fn migrate() Array[String] !Error {
-        let done = this.applied() !>
+        this.check_duplicates() !>
+        let table = this.table_name() !>
+        let done = this.applied_set() !>
         let ran: Array[String] = .{}
         each this.in_order() as migration {
-            if done.contains(migration.name) : continue
-            this.run_one(migration) !>
+            if done.has(migration.name) : continue
+            this.run_one(migration, table) !>
             ran.append(migration.name)
         }
         return ran
+    }
+
+    fn applied_set() Map[bool] !Error {
+        let list = this.applied() !>
+        let set: Map[bool] = .{}
+        each list as name : set.set(name, true)
+        return set
+    }
+
+    fn check_duplicates() !Error {
+        let seen: Map[bool] = .{}
+        each this.migrations as migration {
+            if seen.has(migration.name) {
+                throw .error("Duplicate migration name '" + migration.name + "'", "", "")
+            }
+            seen.set(migration.name, true)
+        }
+    }
+
+    fn table_name() String !Error {
+        if !is_column_name(this.table) {
+            throw .syntax("'" + this.table + "' is not a valid migration table name", "", "")
+        }
+        return this.table
     }
 
     // The migrations by name, whatever order they were added in
@@ -100,16 +139,31 @@ use valk.time
         })
     }
 
-    fn run_one(migration: Migration) !Error {
+    fn run_one(migration: Migration, table: String) !Error {
         let db = this.db
+        let insert_sql = db.dialect == Dialect.postgres
+            ? "INSERT INTO " + table + " (name, applied_at) VALUES ($1, $2)"
+            : "INSERT INTO " + table + " (name, applied_at) VALUES (?, ?)"
+        let insert_args = Array[Value]{ Value.of(migration.name), Value.of(time.DateTime.now().to_iso8601()) }
+
+        if !migration.transactional {
+            each split_statements(migration.sql, db.dialect) as statement {
+                db.driver.exec(statement, no_values) ! {
+                    throw migration_error(E, "Migration '" + migration.name + "' failed: " + E.message, statement)
+                }
+            }
+            db.driver.exec(insert_sql, insert_args) !>
+            return
+        }
+
         db.begin() !>
         each split_statements(migration.sql, db.dialect) as statement {
-            db.exec(statement) ! {
+            db.driver.exec(statement, no_values) ! {
                 db.rollback() _
                 throw migration_error(E, "Migration '" + migration.name + "' failed: " + E.message, statement)
             }
         }
-        db.exec("INSERT INTO " + this.table + " (name, applied_at) VALUES (:name, :at)", .{ "name" => migration.name, "at" => time.DateTime.now().to_iso8601() }) ! {
+        db.driver.exec(insert_sql, insert_args) ! {
             db.rollback() _
             throw E
         }
@@ -119,8 +173,8 @@ use valk.time
         }
     }
 
-    fn ensure_table() !Error {
-        this.db.exec("CREATE TABLE IF NOT EXISTS " + this.table + " (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(40) NOT NULL)") !>
+    fn ensure_table(table: String) !Error {
+        this.db.driver.exec("CREATE TABLE IF NOT EXISTS " + table + " (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(40) NOT NULL)", no_values) !>
     }
 }
 
@@ -151,10 +205,11 @@ fn split_statements(sql: String, dialect: Dialect (Dialect.sqlite)) Array[String
     let depth: uint = 0
     let after_end = false
     while i < length {
-        let skipped = skip_quoted(sql, i, dialect == Dialect.mysql)
+        let skipped = skip_quoted(sql, i, dialect)
         if skipped > i {
-            // Line comments are left out; everything else is kept as it is
-            if sql[i] != '-' {
+            // Line comments (`--` and MySQL `#`) are left out; everything else is kept as it is
+            let is_line_comment = sql[i] == '-' || (dialect == Dialect.mysql && sql[i] == '#')
+            if !is_line_comment {
                 while i < skipped : current.write_byte(sql[i++])
             }
             i = skipped
@@ -167,9 +222,15 @@ fn split_statements(sql: String, dialect: Dialect (Dialect.sqlite)) Array[String
             let word = sql.range(start, i - start)
             current.write(word)
             words++
-            if words == 1 : create = word_is(word, "CREATE")
-            else if create && !body && (word_is(word, "TRIGGER") || word_is(word, "PROCEDURE") || word_is(word, "FUNCTION")) : body = true
-            else if body {
+            if words == 1 {
+                create = word_is(word, "CREATE")
+            } else if create && !body {
+                if word_is(word, "TRIGGER") || word_is(word, "PROCEDURE") || word_is(word, "FUNCTION") {
+                    body = true
+                } else if is_non_body_create_target(word) {
+                    create = false
+                }
+            } else if body {
                 // `END CASE` closes the CASE it names
                 if word_is(word, "BEGIN") || (word_is(word, "CASE") && !after_end) : depth++
                 else if word_is(word, "END") && depth > 0 && !ends_block_statement(sql, i) : depth--
@@ -178,6 +239,7 @@ fn split_statements(sql: String, dialect: Dialect (Dialect.sqlite)) Array[String
             continue
         }
         i++
+        if ch == '(' && !body : create = false
         if ch == ';' : after_end = false
         if ch == ';' && depth == 0 {
             let statement = trim_space(current.to_string())
@@ -193,6 +255,20 @@ fn split_statements(sql: String, dialect: Dialect (Dialect.sqlite)) Array[String
     let last = trim_space(current.to_string())
     if last.length > 0 : out.append(last)
     return out
+}
+
+fn is_non_body_create_target(word: String) bool {
+    return word_is(word, "TABLE")
+        || word_is(word, "VIEW")
+        || word_is(word, "INDEX")
+        || word_is(word, "SEQUENCE")
+        || word_is(word, "SCHEMA")
+        || word_is(word, "DATABASE")
+        || word_is(word, "TYPE")
+        || word_is(word, "DOMAIN")
+        || word_is(word, "EXTENSION")
+        || word_is(word, "POLICY")
+        || word_is(word, "RULE")
 }
 
 fn word_is(word: String, upper: String) bool {

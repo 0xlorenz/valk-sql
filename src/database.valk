@@ -97,6 +97,7 @@
             let seen = known.get(statement) !? null
             if isset(seen) {
                 let names = seen.names
+                if names.length == 0 : return (seen.text, no_values)
                 let args = Array[Value].new(names.length)
                 let listed = false
                 each names as name {
@@ -113,16 +114,15 @@
             }
         }
         let args = Array[Value]{}
-        let text = bind_named(statement, values, args, this.driver.dialect) !>
+        let names = Array[String]{}
+        let text, has_list = bind_named_ex(statement, values, args, this.driver.dialect, names) !>
+        if !has_list : this.remember(statement, text, names)
         if args.length == 0 : return (text, no_values)
-        this.remember(statement, text, args)
         return (text, args)
     }
 
     // Keeps a statement whose values were all single, with the names in the order they were taken
-    - fn remember(statement: String, text: String, args: Array[Value]) {
-        let names = named_order(statement, this.driver.dialect)
-        if names.length != args.length : return
+    - fn remember(statement: String, text: String, names: Array[String]) {
         let known = this.statements ?? <{
             let created = Map[NamedStatement]{}
             this.statements = created
@@ -166,6 +166,81 @@
     /// ```
     + fn value(statement: String, values: ?Map[Value] (null)) Value !Error {
         return first_value(this.one(statement, values) !>)
+    }
+
+    /// Runs a statement and streams every row directly into `T`, reusing one row map instead of
+    /// allocating a map per row.
+    + fn all_to[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
+        let rows = this.query(statement, values) !>
+        return scan_all[T](rows, bool_columns) !>
+    }
+
+    /// Runs a statement and scans its first row into `T`, or null when it answered with none.
+    + fn one_to[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
+        let rows = this.query(statement, values) !>
+        return scan_one[T](rows, bool_columns) !>
+    }
+
+    /// Streams rows one at a time into `T`, passing each to `handler` and stopping early when it
+    /// returns false. Returns how many rows were seen.
+    + fn each_to[T](statement: String, values: ?Map[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+        let rows = this.query(statement, values) !>
+        return scan_each[T](rows, bool_columns, handler) !>
+    }
+
+    /// High-performance fast path: runs a statement with positional driver placeholders (`?` or
+    /// `$1`) and positional `args`, bypassing `:name` scanning and map allocation.
+    + fn exec_raw(statement: String, args: ?Array[Value] (null)) uint !Error {
+        return this.driver.exec(statement, args ?? no_values) !>
+    }
+
+    /// High-performance fast path: runs a statement with positional `args` and returns its `Rows`.
+    + fn query_raw(statement: String, args: ?Array[Value] (null)) Rows !Error {
+        return this.driver.query(statement, args ?? no_values) !>
+    }
+
+    /// High-performance fast path: runs a statement with positional `args` and returns every row.
+    + fn all_raw(statement: String, args: ?Array[Value] (null)) Array[Map[Value]] !Error {
+        let rows = this.query_raw(statement, args) !>
+        return read_all(rows) !>
+    }
+
+    /// High-performance fast path: runs a statement with positional `args` and returns its first
+    /// row, or null.
+    + fn one_raw(statement: String, args: ?Array[Value] (null)) ?Map[Value] !Error {
+        let rows = this.query_raw(statement, args) !>
+        return read_one(rows) !>
+    }
+
+    /// High-performance fast path: runs a statement with positional `args` and returns the first
+    /// value of its first row, or NULL.
+    + fn value_raw(statement: String, args: ?Array[Value] (null)) Value !Error {
+        return first_value(this.one_raw(statement, args) !>)
+    }
+
+    /// High-performance fast path: streams rows of a positional statement one at a time, reusing
+    /// one row map.
+    + fn each_row_raw(statement: String, args: ?Array[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+        let rows = this.query_raw(statement, args) !>
+        return walk_rows(rows, handler) !>
+    }
+
+    /// High-performance fast path: streams every row of a positional statement directly into `T`.
+    + fn all_raw_to[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
+        let rows = this.query_raw(statement, args) !>
+        return scan_all[T](rows, bool_columns) !>
+    }
+
+    /// High-performance fast path: scans the first row of a positional statement directly into `T`.
+    + fn one_raw_to[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
+        let rows = this.query_raw(statement, args) !>
+        return scan_one[T](rows, bool_columns) !>
+    }
+
+    /// High-performance fast path: streams rows of a positional statement into `T` one at a time.
+    + fn each_raw_to[T](statement: String, args: ?Array[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+        let rows = this.query_raw(statement, args) !>
+        return scan_each[T](rows, bool_columns, handler) !>
     }
 
     /// Reads the `:name` placeholders of a statement once, to run it many times with other

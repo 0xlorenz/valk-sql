@@ -19,6 +19,11 @@
     text: String
     names: Array[String]
 
+    /// How many positional placeholders the prepared statement expects.
+    + get param_count: uint {
+        return this.names.length
+    }
+
     /// Runs the statement and returns how many rows it changed.
     + fn exec(values: ?Map[Value] (null)) uint !Error {
         return this.db.driver.exec(this.text, this.args(values) !>) !>
@@ -46,6 +51,136 @@
         return first_value(this.one(values) !>)
     }
 
+    /// Streams rows one at a time, reusing one row map, stopping early when `handler` returns false.
+    + fn each_row(values: ?Map[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+        let rows = this.query(values) !>
+        return walk_rows(rows, handler) !>
+    }
+
+    /// Runs the statement and streams every row directly into `T`.
+    + fn all_to[T](values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
+        let rows = this.query(values) !>
+        return scan_all[T](rows, bool_columns) !>
+    }
+
+    /// Runs the statement and scans its first row into `T`, or null when there is none.
+    + fn one_to[T](values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
+        let rows = this.query(values) !>
+        return scan_one[T](rows, bool_columns) !>
+    }
+
+    /// Streams rows one at a time directly into `T`, stopping early when `handler` returns false.
+    + fn each_to[T](values: ?Map[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+        let rows = this.query(values) !>
+        return scan_each[T](rows, bool_columns, handler) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` in placeholder order,
+    /// avoiding `Map[Value]` allocation and name lookups.
+    + fn exec_args(args: ?Array[Value] (null)) uint !Error {
+        let checked = this.check_positional(args) !>
+        return this.db.driver.exec(this.text, checked) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and returns `Rows`.
+    + fn query_args(args: ?Array[Value] (null)) Rows !Error {
+        let checked = this.check_positional(args) !>
+        return this.db.driver.query(this.text, checked) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and returns every row.
+    + fn all_args(args: ?Array[Value] (null)) Array[Map[Value]] !Error {
+        let rows = this.query_args(args) !>
+        return read_all(rows) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and returns its first
+    /// row, or null.
+    + fn one_args(args: ?Array[Value] (null)) ?Map[Value] !Error {
+        let rows = this.query_args(args) !>
+        return read_one(rows) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and returns the first
+    /// value of its first row, or NULL.
+    + fn value_args(args: ?Array[Value] (null)) Value !Error {
+        return first_value(this.one_args(args) !>)
+    }
+
+    /// High-performance fast path: streams rows of the statement with positional `args`.
+    + fn each_row_args(args: ?Array[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+        let rows = this.query_args(args) !>
+        return walk_rows(rows, handler) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and scans all rows into `T`.
+    + fn all_args_to[T](args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
+        let rows = this.query_args(args) !>
+        return scan_all[T](rows, bool_columns) !>
+    }
+
+    /// High-performance fast path: runs the statement with positional `args` and scans the first row into `T`.
+    + fn one_args_to[T](args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
+        let rows = this.query_args(args) !>
+        return scan_one[T](rows, bool_columns) !>
+    }
+
+    /// High-performance fast path: streams rows with positional `args` into `T`.
+    + fn each_args_to[T](args: ?Array[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+        let rows = this.query_args(args) !>
+        return scan_each[T](rows, bool_columns, handler) !>
+    }
+
+    /// Executes the statement once per parameter map in `rows`, reusing a single argument buffer
+    /// across iterations. Returns the total number of affected rows.
+    + fn exec_many(rows: Array[Map[Value]]) uint !Error {
+        let total: uint = 0
+        let names = this.names
+        let buf = names.length > 0 ? Array[Value].new(names.length) : no_values
+        let driver = this.db.driver
+        let text = this.text
+        each rows as row {
+            if names.length > 0 {
+                buf.clear()
+                each names as name {
+                    let value = row.get(name) ! throw .syntax("No value for the placeholder ':" + name + "'", "", this.sql)
+                    if value.type == TYPE.list : throw .syntax("A list cannot be bound to ':" + name + "' of a prepared statement", "", this.sql)
+                    buf.append(value)
+                }
+            }
+            total += driver.exec(text, buf) !>
+        }
+        return total
+    }
+
+    /// High-performance batch helper: executes the statement once per positional argument array
+    /// in `rows`. Returns the total number of affected rows.
+    + fn exec_many_args(rows: Array[Array[Value]]) uint !Error {
+        let total: uint = 0
+        let driver = this.db.driver
+        let text = this.text
+        each rows as row {
+            let checked = this.check_positional(row) !>
+            total += driver.exec(text, checked) !>
+        }
+        return total
+    }
+
+    // Validates positional arguments against the prepared placeholder count
+    fn check_positional(args: ?Array[Value]) Array[Value] !Error {
+        let expected = this.names.length
+        let list = args ?? no_values
+        if list.length != expected {
+            throw .syntax("Expected %{expected} arguments for prepared statement, got %{list.length}", "", this.sql)
+        }
+        each list as value {
+            if value.type == TYPE.list {
+                throw .syntax("A list cannot be bound to a prepared statement", "", this.sql)
+            }
+        }
+        return list
+    }
+
     // The values in the order of the placeholders
     fn args(values: ?Map[Value]) Array[Value] !Error {
         let names = this.names
@@ -71,8 +206,28 @@ fn prepare_statement(db: Db, statement: String) Statement !Error {
     let placeholders = Map[Value]{}
     each names as name : placeholders.set(name, Value.null())
     let args = Array[Value]{}
-    let text = bind_named(statement, placeholders, args, db.dialect) !>
+    let text, _ = bind_named_ex(statement, placeholders, args, db.dialect, null) !>
     return Statement { db: db, sql: statement, text: text, names: names }
+}
+
+fn walk_rows(rows: Rows, handler: fn(Map[Value])(bool !Error)) uint !Error {
+    let row: Map[Value] = .{}
+    let seen: uint = 0
+    while true {
+        let found = rows.next(row) ! {
+            rows.close()
+            throw E
+        }
+        if !found : break
+        seen++
+        let carry_on = handler(row) ! {
+            rows.close()
+            throw E
+        }
+        if !carry_on : break
+    }
+    rows.close()
+    return seen
 }
 
 fn read_all(rows: Rows) Array[Map[Value]] !Error {
