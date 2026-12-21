@@ -102,7 +102,7 @@ fn scan_named(statement: String, values: ?Map[Value], out: ByteBuffer, args: Arr
         while i < length && is_word_byte(statement[i]) : i++
         let name = statement.range(start, i - start)
         if isset(names) : names.append(name)
-        let named_values = values ?! throw .syntax("No value for the placeholder ':" + name + "'", "", statement)
+        let named_values = values ?? throw .syntax("No value for the placeholder ':" + name + "'", "", statement)
         let value = named_values.get(name) ! {
             throw .syntax("No value for the placeholder ':" + name + "'", "", statement)
         }
@@ -225,7 +225,7 @@ fn place_value(out: ByteBuffer, args: Array[Value], value: Value, dialect: Diale
         out.write("NULL")
         return
     }
-    let items = value.items ?! {
+    let items = value.items ?? {
         out.write("NULL")
         return
     }
@@ -252,7 +252,7 @@ fn write_placeholder(out: ByteBuffer, args: Array[Value], value: Value, dialect:
 
 // Shallow copy of a named values map so caller mutations do not alter a built Query
 fn copy_named_values(values: ?Map[Value]) ?Map[Value] {
-    let source = values ?! return null
+    let source = values ?? return null
     if source.length == 0 : return null
     let copy = Map[Value]{}
     each source as v, k {

@@ -149,27 +149,27 @@ fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !Error {
     #else
     let result = T.$nonnull {
         #loop properties T as prop
-        prop: <{
+        prop: {
             #if prop.$tag("sql") == "-"
             #if prop.$has_default_value
-            return prop.$default_value
+            <- prop.$default_value
             #else
             #error "Skipped SQL property has no default value"
             #end
             #elif prop.$type.$is_nullable
             let col_name = prop.$tag("sql", prop.name)
-            let cell = row.get(col_name) ! return prop.$default_value
-            if cell.is_null() : return null
-            return sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            let cell = row.get(col_name) ! <- prop.$default_value
+            if cell.is_null() : <- null
+            <- sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
             #elif prop.$has_explicit_default_value || (prop.$has_tag("omitempty") && prop.$has_default_value)
             let col_name = prop.$tag("sql", prop.name)
-            let cell = row.get(col_name) ! return prop.$default_value
-            if cell.is_null() : return prop.$default_value
-            return sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            let cell = row.get(col_name) ! <- prop.$default_value
+            if cell.is_null() : <- prop.$default_value
+            <- sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
             #else
             let col_name = prop.$tag("sql", prop.name)
             let cell = row.get(col_name) ! throw scan_error(row, prop.name, col_name, "missing required column")
-            return sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            <- sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
             #end
         }
         #end

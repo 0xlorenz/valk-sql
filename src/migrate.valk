@@ -63,7 +63,7 @@ use valk.time
         }
         names.sort()
         each names as name {
-            this.add(name, files.get(name) !? "")
+            this.add(name, files.get(name) ! "")
         }
         return this
     }
@@ -75,7 +75,7 @@ use valk.time
         let rows = this.db.all_raw("SELECT name FROM " + table + " ORDER BY name") !>
         let names: Array[String] = .{}
         each rows as row {
-            names.append((row.get("name") !? Value.null()).to_string())
+            names.append((row.get("name") ! Value.null()).to_string())
         }
         return names
     }

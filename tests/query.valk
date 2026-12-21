@@ -14,8 +14,8 @@ test "Building selects" {
     assert(query.to_sql() == "SELECT id, name FROM users WHERE (age > ?) AND (active = ?) ORDER BY name ASC LIMIT 10 OFFSET 20")
     let args = query.args()
     assert(args.length == 2)
-    assert((args.get(0) !? sql.Value.null()).to_int() == 18)
-    assert((args.get(1) !? sql.Value.null()).to_int() == 1)
+    assert((args.get(0) ! sql.Value.null()).to_int() == 18)
+    assert((args.get(1) ! sql.Value.null()).to_int() == 1)
 
     // The same query, written for Postgres
     assert(query.to_sql(sql.Dialect.postgres) == "SELECT id, name FROM users WHERE (age > $1) AND (active = $2) ORDER BY name ASC LIMIT 10 OFFSET 20")
@@ -36,7 +36,7 @@ test "Building selects" {
     // The values come out in the order the placeholders take them: joins, where, having
     let report_args = report.args()
     assert(report_args.length == 2)
-    assert((report_args.get(1) !? sql.Value.null()).to_int() == 2)
+    assert((report_args.get(1) ! sql.Value.null()).to_int() == 2)
 
     // IN lists get one placeholder per value
     let in_query = sql.Query.select().from("users").where_in("id", .{ sql.Value.of_int(1), sql.Value.of_int(2), sql.Value.of_int(3) })
@@ -75,8 +75,8 @@ test "Building writes" {
     let update_args = update.args()
     assert(update_args.length == 3)
     // The SET values come before the WHERE values, as the statement reads them
-    assert((update_args.get(0) !? sql.Value.null()).to_string() == "Bob")
-    assert((update_args.get(2) !? sql.Value.null()).to_int() == 7)
+    assert((update_args.get(0) ! sql.Value.null()).to_string() == "Bob")
+    assert((update_args.get(2) ! sql.Value.null()).to_int() == 7)
 
     let delete = sql.Query.delete_from("users").where("id", 3)
     assert(delete.to_sql() == "DELETE FROM users WHERE (id = ?)")
@@ -92,20 +92,20 @@ test "Running a built query" {
         return
     }
     assert(rows.length == 1)
-    assert((driver.statements.get(0) !? "") == "SELECT * FROM users WHERE (id = ?)")
-    assert((driver.statement_args.get(0) !? .{}).length == 1)
+    assert((driver.statements.get(0) ! "") == "SELECT * FROM users WHERE (id = ?)")
+    assert((driver.statement_args.get(0) ! .{}).length == 1)
 
     // one() asks for a single row
     let one = db.select().from("users").where("id", 4).one() ! { assert(false) return }
     assert(isset(one))
-    assert((driver.statements.get(1) !? "").ends_with("LIMIT 1"))
+    assert((driver.statements.get(1) ! "").ends_with("LIMIT 1"))
 
     // ...without changing the query for a later run
     let reused = db.select().from("users").offset(5)
     reused.one() ! { assert(false) return }
     reused.all() ! { assert(false) return }
-    assert((driver.statements.get(2) !? "") == "SELECT * FROM users LIMIT 1 OFFSET 5")
-    assert((driver.statements.get(3) !? "") == "SELECT * FROM users LIMIT -1 OFFSET 5")
+    assert((driver.statements.get(2) ! "") == "SELECT * FROM users LIMIT 1 OFFSET 5")
+    assert((driver.statements.get(3) ! "") == "SELECT * FROM users LIMIT -1 OFFSET 5")
 
     // value() reads the first column
     driver.answer = .{ row(.{ "total" => sql.Value.of_int(12) }) }
@@ -187,9 +187,9 @@ test "Mixing AND and OR" {
     // The values come out in the order the placeholders take them
     let args = grouped.args()
     assert(args.length == 3)
-    assert((args.get(0) !? sql.Value.null()).to_bool())
-    assert((args.get(1) !? sql.Value.null()).to_string() == "admin")
-    assert((args.get(2) !? sql.Value.null()).to_int() == 100)
+    assert((args.get(0) ! sql.Value.null()).to_bool())
+    assert((args.get(1) ! sql.Value.null()).to_string() == "admin")
+    assert((args.get(2) ! sql.Value.null()).to_int() == 100)
 
     // Groups inside groups, the other way around: OR of two ANDs
     let nested = sql.Query.select().from("users")
@@ -206,7 +206,7 @@ test "Mixing AND and OR" {
     })
     assert(nested.to_sql() == "SELECT * FROM users WHERE ((role = ?) AND (active = ?)) OR ((role = ?) AND ((score > ?) OR (score IS NULL)))")
     assert(nested.args().length == 4)
-    assert((nested.args().get(3) !? sql.Value.null()).to_int() == 50)
+    assert((nested.args().get(3) ! sql.Value.null()).to_int() == 50)
 
     // An empty group writes nothing at all
     let empty = sql.Query.select().from("t")
@@ -231,8 +231,8 @@ test "Mixing AND and OR" {
     update.or_where("score", "<", 10)
     assert(update.to_sql() == "UPDATE users SET active = ? WHERE (role = ?) OR (score < ?)")
     let update_args = update.args()
-    assert((update_args.get(0) !? sql.Value.null()).to_int() == 0)
-    assert((update_args.get(1) !? sql.Value.null()).to_string() == "guest")
+    assert((update_args.get(0) ! sql.Value.null()).to_int() == 0)
+    assert((update_args.get(1) ! sql.Value.null()).to_string() == "guest")
 
     // HAVING mixes the same way
     let report = sql.Query.select("team, count(*) AS n").from("results")
@@ -336,8 +336,8 @@ test "Walking a result in chunks" {
     assert(pages.length == 2)
 
     // Every page is its own statement, with a limit and an offset
-    assert((driver.statements.get(0) !? "").ends_with("LIMIT 3"))
-    assert((driver.statements.get(1) !? "").ends_with("LIMIT 3 OFFSET 3"))
+    assert((driver.statements.get(0) ! "").ends_with("LIMIT 3"))
+    assert((driver.statements.get(1) ! "").ends_with("LIMIT 3 OFFSET 3"))
 
     // A handler that says stop is not asked again
     driver.statements.clear()
@@ -370,14 +370,14 @@ test "Walking by a column instead of an offset" {
     assert(rounds.length == 2)
 
     // The first page asks for the caller's conditions, ordered by the column
-    let first = driver.statements.get(0) !? ""
+    let first = driver.statements.get(0) ! ""
     assert(first == "SELECT * FROM t WHERE ((active = ?)) ORDER BY id LIMIT 2")
     // The second asks for what comes after the last id of the first, conditions and all
-    let second = driver.statements.get(1) !? ""
+    let second = driver.statements.get(1) ! ""
     assert(second == "SELECT * FROM t WHERE ((active = ?)) AND (id > ?) ORDER BY id LIMIT 2")
-    let second_args = driver.statement_args.get(1) !? .{}
+    let second_args = driver.statement_args.get(1) ! .{}
     assert(second_args.length == 2)
-    assert((second_args.get(1) !? sql.Value.null()).to_int() == 9)
+    assert((second_args.get(1) ! sql.Value.null()).to_int() == 9)
 
     // A qualified or quoted column is read from the row by its own name
     driver.answer = .{ row(.{ "id" => sql.Value.of_int(3) }) }
@@ -407,7 +407,7 @@ test "Walking rows one at a time" {
 
     let totals: Array[int] = .{}
     let seen = db.each_row("SELECT n FROM t", .{}, fn(row: Map[sql.Value]) bool !sql.Error {
-        totals.append((row.get("n") !? sql.Value.null()).to_int())
+        totals.append((row.get("n") ! sql.Value.null()).to_int())
         return true
     }) ! { println(E.message) assert(false) return }
     assert(seen == 3)
@@ -434,8 +434,8 @@ test "Where with a column, an operator and a value" {
     assert(query.to_sql() == "SELECT * FROM users WHERE (name = ?) AND (age >= ?) AND (email LIKE ?) AND (deleted_at IS NULL) AND (banned_at IS NOT NULL) AND (id IN (?, ?)) AND (team NOT IN (?)) OR (lower(nick) = ? OR role = ?)")
     let values = query.args()
     assert(values.length == 8)
-    assert((values.get(0) !? sql.Value.null()).to_string() == "Ada" && (values.get(3) !? sql.Value.null()).to_int() == 4)
-    assert((values.get(7) !? sql.Value.null()).to_string() == "admin")
+    assert((values.get(0) ! sql.Value.null()).to_string() == "Ada" && (values.get(3) ! sql.Value.null()).to_int() == 4)
+    assert((values.get(7) ! sql.Value.null()).to_string() == "admin")
     assert(query.to_sql(sql.Dialect.postgres).ends_with("OR (lower(nick) = $7 OR role = $8)"))
 
     // HAVING and joins take the same forms
@@ -509,7 +509,7 @@ test "Builder statements are valid for every database" {
     let args = query.args()
     let expected = Array[int]{ 1, 2, 3, 3, 4, 5, 6, 7 }
     assert(args.length == expected.length)
-    each args as arg, i : assert(arg.to_int() == (expected.get(i) !? 0))
+    each args as arg, i : assert(arg.to_int() == (expected.get(i) ! 0))
 
     // An operator that is not on the list never reaches the statement
     let driver = fake()
@@ -542,7 +542,7 @@ test "Counting a grouped query counts its groups" {
     driver.answer = .{ row(.{ "n" => sql.Value.of_int(3) }) }
     let n = db.select("team").from("results").where("season", 2026).group_by("team").order_by("team").limit(2).count() ! { assert(false) return }
     assert(n == 3)
-    assert((driver.statements.get(0) !? "") == "SELECT count(*) AS n FROM (SELECT team FROM results WHERE (season = ?) GROUP BY team) AS counted")
+    assert((driver.statements.get(0) ! "") == "SELECT count(*) AS n FROM (SELECT team FROM results WHERE (season = ?) GROUP BY team) AS counted")
 }
 
 test "Counting a DISTINCT query counts the distinct rows" {
@@ -551,7 +551,7 @@ test "Counting a DISTINCT query counts the distinct rows" {
     driver.answer = .{ row(.{ "n" => sql.Value.of_int(4) }) }
     let n = db.select("DISTINCT city").from("users").count() ! { assert(false) return }
     assert(n == 4)
-    assert((driver.statements.get(0) !? "") == "SELECT count(*) AS n FROM (SELECT DISTINCT city FROM users) AS counted")
+    assert((driver.statements.get(0) ! "") == "SELECT count(*) AS n FROM (SELECT DISTINCT city FROM users) AS counted")
 }
 
 test "Quoting names" {
@@ -601,17 +601,17 @@ test "RETURNING with one() and value() does not emit LIMIT 1" {
 
     let inserted = db.insert_into("users").values(.{ "name" => "Ada" }).returning("id").one() ! { println(E.message) assert(false) return }
     assert(isset(inserted))
-    assert((driver.statements.get(0) !? "") == "INSERT INTO users (name) VALUES ($1) RETURNING id")
+    assert((driver.statements.get(0) ! "") == "INSERT INTO users (name) VALUES ($1) RETURNING id")
 
     let id_val = db.insert_into("users").values(.{ "name" => "Bob" }).returning("id").value() ! { println(E.message) assert(false) return }
     assert(id_val.to_int() == 42)
-    assert((driver.statements.get(1) !? "") == "INSERT INTO users (name) VALUES ($1) RETURNING id")
+    assert((driver.statements.get(1) ! "") == "INSERT INTO users (name) VALUES ($1) RETURNING id")
 
     db.update("users").set("name", "Grace").where("id", 42).returning("id").one() ! { println(E.message) assert(false) return }
-    assert((driver.statements.get(2) !? "") == "UPDATE users SET name = $1 WHERE (id = $2) RETURNING id")
+    assert((driver.statements.get(2) ! "") == "UPDATE users SET name = $1 WHERE (id = $2) RETURNING id")
 
     db.delete_from("users").where("id", 42).returning("id").value() ! { println(E.message) assert(false) return }
-    assert((driver.statements.get(3) !? "") == "DELETE FROM users WHERE (id = $1) RETURNING id")
+    assert((driver.statements.get(3) ! "") == "DELETE FROM users WHERE (id = $1) RETURNING id")
 }
 
 test "Expanded Query builder features: distinct, joins, between, or_*, locking, clone, exists, INSERT IGNORE" {
@@ -665,7 +665,7 @@ test "Expanded Query builder features: distinct, joins, between, or_*, locking, 
     driver.answer = .{ row(.{ "1" => sql.Value.of_int(1) }) }
     let has_rows = db.select("name").distinct().from("users").where("active", true).order_by("name").for_update().exists() ! { println(E.message) assert(false) return }
     assert(has_rows)
-    assert((driver.statements.get(0) !? "") == "SELECT 1 FROM users WHERE (active = ?) LIMIT 1")
+    assert((driver.statements.get(0) ! "") == "SELECT 1 FROM users WHERE (active = ?) LIMIT 1")
 
     driver.answer = .{}
     assert(!(db.select().from("users").exists() ! { assert(false) return }))
@@ -673,9 +673,9 @@ test "Expanded Query builder features: distinct, joins, between, or_*, locking, 
     // count() with distinct() flag and with tab before DISTINCT
     driver.answer = .{ row(.{ "n" => sql.Value.of_int(5) }) }
     assert((db.select("city").distinct().from("users").for_update().count() ! { assert(false) return }) == 5)
-    assert((driver.statements.get(2) !? "") == "SELECT count(*) AS n FROM (SELECT DISTINCT city FROM users) AS counted")
+    assert((driver.statements.get(2) ! "") == "SELECT count(*) AS n FROM (SELECT DISTINCT city FROM users) AS counted")
     assert((db.select("\tDISTINCT\tcity").from("users").count() ! { assert(false) return }) == 5)
-    assert((driver.statements.get(3) !? "") == "SELECT count(*) AS n FROM (SELECT \tDISTINCT\tcity FROM users) AS counted")
+    assert((driver.statements.get(3) ! "") == "SELECT count(*) AS n FROM (SELECT \tDISTINCT\tcity FROM users) AS counted")
 
     // Buffer-reusing build_into
     let buf = ByteBuffer.new(64)
@@ -715,7 +715,7 @@ test "MySQL escapes and literal 0x01 bytes in raw fragments" {
         .where_raw("msg = 'it\\'s :not_a_param' AND raw = '\x01' AND id = :id", .{ "id" => 9 })
     let my_sql, my_args = q.to_sql_args(sql.Dialect.mysql)
     assert(my_sql == "SELECT * FROM t WHERE (msg = 'it\\'s :not_a_param' AND raw = '\x01' AND id = ?)")
-    assert(my_args.length == 1 && (my_args.get(0) !? sql.Value.null()).to_int() == 9)
+    assert(my_args.length == 1 && (my_args.get(0) ! sql.Value.null()).to_int() == 9)
 
     let pg_q = sql.Query.select().from("t")
         .where_raw("raw = '\x01' AND id = :id", .{ "id" => 3 })
@@ -784,16 +784,16 @@ test "Tx savepoints, nested transactions, parity methods, and use-after-close re
 
     let tx = db.begin_transaction(true) ! { assert(false) return }
     assert(tx.dialect == sql.Dialect.postgres)
-    assert((driver.transactions.get(0) !? "") == "begin immediate")
+    assert((driver.transactions.get(0) ! "") == "begin immediate")
 
     // Manual savepoints
     tx.savepoint("s1") ! { assert(false) return }
     tx.exec("INSERT INTO t VALUES (:v)", .{ "v" => 1 }) ! { assert(false) return }
     tx.rollback_to("s1") ! { assert(false) return }
     tx.release("s1") ! { assert(false) return }
-    assert((driver.statements.get(0) !? "") == "SAVEPOINT s1")
-    assert((driver.statements.get(2) !? "") == "ROLLBACK TO SAVEPOINT s1")
-    assert((driver.statements.get(3) !? "") == "RELEASE SAVEPOINT s1")
+    assert((driver.statements.get(0) ! "") == "SAVEPOINT s1")
+    assert((driver.statements.get(2) ! "") == "ROLLBACK TO SAVEPOINT s1")
+    assert((driver.statements.get(3) ! "") == "RELEASE SAVEPOINT s1")
 
     // Invalid savepoint name rejected
     let bad_sp = false
@@ -805,9 +805,9 @@ test "Tx savepoints, nested transactions, parity methods, and use-after-close re
     tx.transaction(fn(inner: sql.Tx) !sql.Error {
         inner.exec_raw("INSERT INTO t VALUES ($1)", .{ sql.Value.of_int(2) }) !>
     }) ! { assert(false) return }
-    assert((driver.statements.get(0) !? "") == "SAVEPOINT sp_1")
-    assert((driver.statements.get(1) !? "") == "INSERT INTO t VALUES ($1)")
-    assert((driver.statements.get(2) !? "") == "RELEASE SAVEPOINT sp_1")
+    assert((driver.statements.get(0) ! "") == "SAVEPOINT sp_1")
+    assert((driver.statements.get(1) ! "") == "INSERT INTO t VALUES ($1)")
+    assert((driver.statements.get(2) ! "") == "RELEASE SAVEPOINT sp_1")
 
     // Nested tx.transaction rolls back to savepoint on error without closing outer tx
     driver.statements.clear()
@@ -817,9 +817,9 @@ test "Tx savepoints, nested transactions, parity methods, and use-after-close re
         throw .constraint("dup", "23505", "")
     }) ! { inner_failed = E is .constraint }
     assert(inner_failed && tx.open)
-    assert((driver.statements.get(0) !? "") == "SAVEPOINT sp_2")
-    assert((driver.statements.get(2) !? "") == "ROLLBACK TO SAVEPOINT sp_2")
-    assert((driver.statements.get(3) !? "") == "RELEASE SAVEPOINT sp_2")
+    assert((driver.statements.get(0) ! "") == "SAVEPOINT sp_2")
+    assert((driver.statements.get(2) ! "") == "ROLLBACK TO SAVEPOINT sp_2")
+    assert((driver.statements.get(3) ! "") == "RELEASE SAVEPOINT sp_2")
 
     // Tx.each_row, Tx.all_to, Tx.one_to, Tx.each_to, Tx.select/insert_into/update/delete_from
     driver.answer = .{

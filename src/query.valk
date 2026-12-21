@@ -363,22 +363,22 @@ class Assignment {
 
     /// Adds a row to an `INSERT`. Every row must have the same columns.
     + fn values(row: Map[Value]) SELF {
-        let columns = this.insert_columns ?? <{
+        let columns = this.insert_columns ?? {
             let created = Array[String].new(row.length)
             each row as value, column : created.append(column)
             this.insert_columns = created
-            return created
+            <- created
         }
-        let values = this.insert_values ?? <{
+        let values = this.insert_values ?? {
             let created = Array[Value].new(columns.length)
             this.insert_values = created
-            return created
+            <- created
         }
         // A column the first row lacks would be dropped without a word
         let same = row.length == columns.length
         each columns as column {
             if !row.has(column) : same = false
-            values.append(row.get(column) !? Value.null())
+            values.append(row.get(column) ! Value.null())
         }
         if !same : this.note("Every row of an insert must have the columns of the first: " + columns.join(", "))
         this.insert_rows++
@@ -636,36 +636,36 @@ class Assignment {
     }
 
     fn where_conditions() Conditions {
-        let conditions = this.conditions ?? <{
+        let conditions = this.conditions ?? {
             let created = Conditions {}
             this.conditions = created
-            return created
+            <- created
         }
         return conditions
     }
     fn having_conditions() Conditions {
-        let havings = this.havings ?? <{
+        let havings = this.havings ?? {
             let created = Conditions {}
             this.havings = created
-            return created
+            <- created
         }
         return havings
     }
 
     fn add_join(start: String, table: String, condition: String, values: ?Map[Value]) {
-        let joins = this.joins ?? <{
+        let joins = this.joins ?? {
             let created = Array[Join]{}
             this.joins = created
-            return created
+            <- created
         }
         joins.append(Join { start: start, table: table, condition: condition, named_values: copy_named_values(values) })
     }
 
     fn add_assignment(assignment: Assignment) {
-        let assignments = this.assignments ?? <{
+        let assignments = this.assignments ?? {
             let created = Array[Assignment]{}
             this.assignments = created
-            return created
+            <- created
         }
         assignments.append(assignment)
     }
@@ -979,7 +979,7 @@ class Assignment {
         if dialect == Dialect.mysql {
             if this.conflict_kind == CONFLICT_NOTHING {
                 // MySQL has no "do nothing"; writing a column to itself is how it is done
-                let column = columns.get(0) !? ""
+                let column = columns.get(0) ! ""
                 out.write(" ON DUPLICATE KEY UPDATE ")
                 out.write(column)
                 out.write(" = ")
@@ -1053,7 +1053,7 @@ fn starts_with_distinct(columns: String) bool {
 }
 
 fn bad_column(columns: ?Array[String]) String {
-    let list = columns ?! return ""
+    let list = columns ?? return ""
     each list as column {
         if !is_column_name(column) : return column_problem(column)
     }

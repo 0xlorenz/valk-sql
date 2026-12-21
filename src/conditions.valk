@@ -65,7 +65,7 @@ class ConditionPart {
 
     /// How many conditions this group holds.
     + get length: uint {
-        let parts = this.parts ?! return 0
+        let parts = this.parts ?? return 0
         return parts.length
     }
 
@@ -270,10 +270,10 @@ class ConditionPart {
     }
 
     fn add(part: ConditionPart) {
-        let parts = this.parts ?? <{
+        let parts = this.parts ?? {
             let created = Array[ConditionPart]{}
             this.parts = created
-            return created
+            <- created
         }
         parts.append(part)
     }
@@ -284,7 +284,7 @@ class ConditionPart {
 
     // Writes the conditions and collects their values in the order the statement takes them
     fn render(out: ByteBuffer, args: Array[Value], dialect: Dialect) {
-        let parts = this.parts ?! return
+        let parts = this.parts ?? return
         each parts as part, index {
             if index > 0 : out.write(part.or ? " OR " : " AND ")
             out.write_byte('(')
@@ -313,8 +313,8 @@ class ConditionPart {
                 out.write(part.column)
                 out.write(part.operator)
                 let values = part.values
-                let low = isset(values) ? (values.get(0) !? Value.null()) : Value.null()
-                let high = isset(values) ? (values.get(1) !? Value.null()) : Value.null()
+                let low = isset(values) ? (values.get(0) ! Value.null()) : Value.null()
+                let high = isset(values) ? (values.get(1) ! Value.null()) : Value.null()
                 write_placeholder(out, args, low, dialect)
                 out.write(" AND ")
                 write_placeholder(out, args, high, dialect)
@@ -330,7 +330,7 @@ class ConditionPart {
 
     // Like `render`, but throws `.syntax` when a raw fragment references a missing placeholder
     fn render_checked(out: ByteBuffer, args: Array[Value], dialect: Dialect) !Error {
-        let parts = this.parts ?! return
+        let parts = this.parts ?? return
         each parts as part, index {
             if index > 0 : out.write(part.or ? " OR " : " AND ")
             out.write_byte('(')
@@ -359,8 +359,8 @@ class ConditionPart {
                 out.write(part.column)
                 out.write(part.operator)
                 let values = part.values
-                let low = isset(values) ? (values.get(0) !? Value.null()) : Value.null()
-                let high = isset(values) ? (values.get(1) !? Value.null()) : Value.null()
+                let low = isset(values) ? (values.get(0) ! Value.null()) : Value.null()
+                let high = isset(values) ? (values.get(1) ! Value.null()) : Value.null()
                 write_placeholder(out, args, low, dialect)
                 out.write(" AND ")
                 write_placeholder(out, args, high, dialect)

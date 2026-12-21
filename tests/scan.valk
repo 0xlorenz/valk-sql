@@ -74,8 +74,8 @@ test "row_to and rows_to with sql tags" {
     assert(acc.active)
     assert(acc.score == 42)
     assert(acc.tags.length == 2)
-    assert((acc.tags.get(0) !? "") == "admin")
-    assert((acc.tags.get(1) !? "") == "founder")
+    assert((acc.tags.get(0) ! "") == "admin")
+    assert((acc.tags.get(1) ! "") == "founder")
     assert(acc.meta.theme == "dark")
     assert(acc.meta.level == 5)
     // sql: "-" skips the column and keeps the field default
@@ -155,14 +155,14 @@ test "values_of with sql tags, insert_into and update" {
     assert(!vals.has("score"))
     assert(!vals.has("computed"))
     assert(!vals.has("fullName"))
-    assert((vals.get("ext_id") !? sql.Value.null()).to_string() == "id_new")
-    assert((vals.get("parent_ext_id") !? sql.Value.of("x")).is_null())
-    assert((vals.get("full_name") !? sql.Value.null()).to_string() == "Ada Lovelace")
-    assert((vals.get("email_addr") !? sql.Value.null()).to_string() == "ada@example.com")
-    assert((vals.get("password_hash") !? sql.Value.null()).to_string() == "h123")
-    assert((vals.get("is_active") !? sql.Value.null()).to_bool())
-    assert((vals.get("tags") !? sql.Value.null()).to_string() == "[\"math\",\"code\"]")
-    assert((vals.get("meta") !? sql.Value.null()).to_string() == "{\"theme\":\"dark\",\"level\":3}")
+    assert((vals.get("ext_id") ! sql.Value.null()).to_string() == "id_new")
+    assert((vals.get("parent_ext_id") ! sql.Value.of("x")).is_null())
+    assert((vals.get("full_name") ! sql.Value.null()).to_string() == "Ada Lovelace")
+    assert((vals.get("email_addr") ! sql.Value.null()).to_string() == "ada@example.com")
+    assert((vals.get("password_hash") ! sql.Value.null()).to_string() == "h123")
+    assert((vals.get("is_active") ! sql.Value.null()).to_bool())
+    assert((vals.get("tags") ! sql.Value.null()).to_string() == "[\"math\",\"code\"]")
+    assert((vals.get("meta") ! sql.Value.null()).to_string() == "{\"theme\":\"dark\",\"level\":3}")
 
     // Round-trip: values_of -> row_to reproduces the record
     let back = sql.row_to[TaggedAccount](vals) ! { println(E.message) assert(false) return }
@@ -171,7 +171,7 @@ test "values_of with sql tags, insert_into and update" {
     assert(back.email == "ada@example.com")
     assert(back.password_hash == "h123")
     assert(back.active)
-    assert(back.tags.length == 2 && (back.tags.get(1) !? "") == "code")
+    assert(back.tags.length == 2 && (back.tags.get(1) ! "") == "code")
     assert(back.meta.theme == "dark" && back.meta.level == 3)
     assert(back.computed == "local")
 
@@ -186,30 +186,30 @@ test "values_of with sql tags, insert_into and update" {
         score: 99
     }
     let vals2 = sql.values_of[TaggedAccount](nil_ext)
-    assert((vals2.get("id") !? sql.Value.null()).to_int() == 5)
+    assert((vals2.get("id") ! sql.Value.null()).to_int() == 5)
     assert(!vals2.has("ext_id"))
-    assert((vals2.get("parent_ext_id") !? sql.Value.null()).to_string() == "id_parent")
-    assert((vals2.get("nickname") !? sql.Value.null()).to_string() == "bobby")
-    assert((vals2.get("score") !? sql.Value.null()).to_int() == 99)
+    assert((vals2.get("parent_ext_id") ! sql.Value.null()).to_string() == "id_parent")
+    assert((vals2.get("nickname") ! sql.Value.null()).to_string() == "bobby")
+    assert((vals2.get("score") ! sql.Value.null()).to_int() == 99)
 
     // Works directly with insert_into and update
     let driver = fake()
     let db = fake_db(driver)
     let pt = PointRow { x: 3, y: 9, label: "skip-me" }
     db.insert_into("points").values(sql.values_of(pt)).run() ! { println(E.message) assert(false) return }
-    assert((driver.statements.get(0) !? "") == "INSERT INTO points (pos_x, pos_y) VALUES (?, ?)")
-    let ins_args = driver.statement_args.get(0) !? .{}
+    assert((driver.statements.get(0) ! "") == "INSERT INTO points (pos_x, pos_y) VALUES (?, ?)")
+    let ins_args = driver.statement_args.get(0) ! .{}
     assert(ins_args.length == 2)
-    assert((ins_args.get(0) !? sql.Value.null()).to_int() == 3)
-    assert((ins_args.get(1) !? sql.Value.null()).to_int() == 9)
+    assert((ins_args.get(0) ! sql.Value.null()).to_int() == 3)
+    assert((ins_args.get(1) ! sql.Value.null()).to_int() == 9)
 
     db.update("points").set_many(sql.values_of(pt)).where("id", 1).run() ! { println(E.message) assert(false) return }
-    assert((driver.statements.get(1) !? "") == "UPDATE points SET pos_x = ?, pos_y = ? WHERE (id = ?)")
-    let upd_args = driver.statement_args.get(1) !? .{}
+    assert((driver.statements.get(1) ! "") == "UPDATE points SET pos_x = ?, pos_y = ? WHERE (id = ?)")
+    let upd_args = driver.statement_args.get(1) ! .{}
     assert(upd_args.length == 3)
-    assert((upd_args.get(0) !? sql.Value.null()).to_int() == 3)
-    assert((upd_args.get(1) !? sql.Value.null()).to_int() == 9)
-    assert((upd_args.get(2) !? sql.Value.null()).to_int() == 1)
+    assert((upd_args.get(0) ! sql.Value.null()).to_int() == 3)
+    assert((upd_args.get(1) ! sql.Value.null()).to_int() == 9)
+    assert((upd_args.get(2) ! sql.Value.null()).to_int() == 1)
 
     // sql.convert also supports to_json_string() types
     assert(sql.convert(FakeId { raw: "id_xyz" }).to_string() == "id_xyz")
@@ -262,10 +262,10 @@ test "row_to and values_of special column types and json tag coexistence" {
 
     // values_of round-trip on SpecialColumns
     let v = sql.values_of(rec)
-    assert((v.get("payload") !? sql.Value.null()).to_string().contains("\"ok\":true"))
-    assert((v.get("raw") !? sql.Value.null()).is_blob())
-    assert((v.get("opt_flag") !? sql.Value.null()).to_bool())
-    assert((v.get("req_col") !? sql.Value.null()).to_string() == "hello")
+    assert((v.get("payload") ! sql.Value.null()).to_string().contains("\"ok\":true"))
+    assert((v.get("raw") ! sql.Value.null()).is_blob())
+    assert((v.get("opt_flag") ! sql.Value.null()).to_bool())
+    assert((v.get("req_col") ! sql.Value.null()).to_string() == "hello")
 
     // Coexistence of sql and json tags on the same class
     let acc = TaggedAccount {
@@ -279,8 +279,8 @@ test "row_to and values_of special column types and json tag coexistence" {
     assert(as_json.contains("\"fullName\":\"Ada\""))
     assert(!as_json.contains("top-secret"))
     let as_sql = sql.values_of(acc)
-    assert((as_sql.get("full_name") !? sql.Value.null()).to_string() == "Ada")
-    assert((as_sql.get("password_hash") !? sql.Value.null()).to_string() == "top-secret")
+    assert((as_sql.get("full_name") ! sql.Value.null()).to_string() == "Ada")
+    assert((as_sql.get("password_hash") ! sql.Value.null()).to_string() == "top-secret")
 }
 
 enum ScanRole : int {
@@ -365,7 +365,7 @@ test "Direct numeric scanning, custom to_sql_value/from_sql_value, nullable defa
 
     // values_of uses to_sql_value() before to_json_string()
     let extracted = sql.values_of(parsed)
-    let custom_val = extracted.get("custom") !? sql.Value.null()
+    let custom_val = extracted.get("custom") ! sql.Value.null()
     assert(custom_val.is_int() && custom_val.int_value == 50)
 
     // Actionable error messages: out-of-range i8, negative u8, f32 overflow, missing column, unexpected NULL

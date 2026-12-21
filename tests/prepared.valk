@@ -12,12 +12,12 @@ test "Prepared statements" {
         assert((insert.exec(.{ "a" => i, "b" => "text " + i }) ! { assert(false) return }) == 1)
     }
     assert(driver.statements.length == 3)
-    assert((driver.statements.get(2) !? "") == "INSERT INTO t (a, b, c) VALUES ($1, $2, $3) -- ':x'")
-    let args = driver.statement_args.get(2) !? .{}
+    assert((driver.statements.get(2) ! "") == "INSERT INTO t (a, b, c) VALUES ($1, $2, $3) -- ':x'")
+    let args = driver.statement_args.get(2) ! .{}
     assert(args.length == 3)
-    assert((args.get(0) !? sql.Value.null()).to_int() == 3)
-    assert((args.get(1) !? sql.Value.null()).to_string() == "text 3")
-    assert((args.get(2) !? sql.Value.null()).to_int() == 3)
+    assert((args.get(0) ! sql.Value.null()).to_int() == 3)
+    assert((args.get(1) ! sql.Value.null()).to_string() == "text 3")
+    assert((args.get(2) ! sql.Value.null()).to_int() == 3)
 
     // NULL is a value like any other
     insert.exec(.{ "a" => sql.Value.null(), "b" => sql.Value.null() }) ! { assert(false) return }
@@ -36,7 +36,7 @@ test "Prepared statements" {
     // A statement without values
     let plain = db.prepare("SELECT 1") ! { assert(false) return }
     plain.all() ! { assert(false) return }
-    assert((driver.statements.get(driver.statements.length - 1) !? "") == "SELECT 1")
+    assert((driver.statements.get(driver.statements.length - 1) ! "") == "SELECT 1")
 
     // A missing value or a list throws syntax
     let missing = false
@@ -57,7 +57,7 @@ test "Prepared statements" {
     let update = tx.prepare("UPDATE t SET b = :b WHERE a = :a") ! { assert(false) return }
     update.exec(.{ "a" => 1, "b" => 2 }) ! { assert(false) return }
     tx.commit() ! { assert(false) return }
-    assert((lite.statements.get(0) !? "") == "UPDATE t SET b = ? WHERE a = ?")
+    assert((lite.statements.get(0) ! "") == "UPDATE t SET b = ? WHERE a = ?")
 }
 
 class StmtRow {
@@ -75,9 +75,9 @@ test "Prepared statement positional fast paths, streaming, batching, and typed s
 
     // Positional exec_args
     assert((ins.exec_args(.{ sql.Value.of_int(1), sql.Value.of("one") }) ! { assert(false) return }) == 1)
-    assert((driver.statements.get(0) !? "") == "INSERT INTO items (id, name) VALUES ($1, $2)")
-    let a0 = driver.statement_args.get(0) !? .{}
-    assert((a0.get(0) !? sql.Value.null()).to_int() == 1 && (a0.get(1) !? sql.Value.null()).to_string() == "one")
+    assert((driver.statements.get(0) ! "") == "INSERT INTO items (id, name) VALUES ($1, $2)")
+    let a0 = driver.statement_args.get(0) ! .{}
+    assert((a0.get(0) ! sql.Value.null()).to_int() == 1 && (a0.get(1) ! sql.Value.null()).to_string() == "one")
 
     // Wrong arg count throws syntax
     let wrong_count = false
@@ -98,9 +98,9 @@ test "Prepared statement positional fast paths, streaming, batching, and typed s
     }) ! { println(E.message) assert(false) return }
     assert(total == 2)
     assert(driver.statements.length == 2)
-    let m0 = driver.statement_args.get(0) !? .{}
-    let m1 = driver.statement_args.get(1) !? .{}
-    assert((m0.get(0) !? sql.Value.null()).to_int() == 10 && (m1.get(0) !? sql.Value.null()).to_int() == 20)
+    let m0 = driver.statement_args.get(0) ! .{}
+    let m1 = driver.statement_args.get(1) ! .{}
+    assert((m0.get(0) ! sql.Value.null()).to_int() == 10 && (m1.get(0) ! sql.Value.null()).to_int() == 20)
 
     // exec_many_args (positional)
     let total2 = ins.exec_many_args(.{
@@ -121,14 +121,14 @@ test "Prepared statement positional fast paths, streaming, batching, and typed s
 
     let named_ids: Array[int] = .{}
     let seen_named = find.each_row(.{ "min" => 1 }, fn(r: Map[sql.Value]) bool !sql.Error {
-        named_ids.append((r.get("id") !? sql.Value.null()).to_int())
+        named_ids.append((r.get("id") ! sql.Value.null()).to_int())
         return named_ids.length < 1
     }) ! { assert(false) return }
     assert(seen_named == 1)
 
     let arg_ids: Array[int] = .{}
     let seen_args = find.each_row_args(.{ sql.Value.of_int(1) }, fn(r: Map[sql.Value]) bool !sql.Error {
-        arg_ids.append((r.get("id") !? sql.Value.null()).to_int())
+        arg_ids.append((r.get("id") ! sql.Value.null()).to_int())
         return true
     }) ! { assert(false) return }
     assert(seen_args == 2 && arg_ids.sum() == 3)

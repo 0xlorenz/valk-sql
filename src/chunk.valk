@@ -54,7 +54,7 @@ extend Query {
         let seen: uint = 0
         let page: uint = 0
         while true {
-            let off = checked_mul_uint(page, size) ?! throw .error("Chunk offset overflows uint", "", "")
+            let off = checked_mul_uint(page, size) ?? throw .error("Chunk offset overflows uint", "", "")
             this.limit(size)
             this.offset(off)
             let statement, args = this.build_checked(db.dialect) !>
@@ -126,8 +126,8 @@ extend Query {
             if rows.length == 0 : return seen
             seen += rows.length
 
-            let last = rows.get(rows.length - 1) !? .{}
-            let next_after = last.get(column) !? last.get(column_name(column)) ! {
+            let last = rows.get(rows.length - 1) ! .{}
+            let next_after = last.get(column) ! last.get(column_name(column)) ! {
                 throw .error("The rows of this query have no column '" + column + "' to walk by", "", "")
             }
             if next_after.is_null() {

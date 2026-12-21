@@ -20,7 +20,7 @@ test "Migrations" {
 
     let ran = migrator.migrate() ! { println(E.message) assert(false) return }
     assert(ran.length == 2)
-    assert((ran.get(0) !? "") == "0001-users.sql")
+    assert((ran.get(0) ! "") == "0001-users.sql")
 
     // The table is created, every statement of a file runs on its own, and the name is recorded
     let statements = driver.statements
@@ -89,9 +89,9 @@ test "Migrations run in the order of their names" {
     migrator.add("0001-a", "CREATE TABLE a (x INT)")
     driver.answer = .{}
     let pending = migrator.pending() ! { assert(false) return }
-    assert((pending.get(0) !? "") == "0001-a")
+    assert((pending.get(0) ! "") == "0001-a")
     let ran = migrator.migrate() ! { assert(false) return }
-    assert((ran.get(0) !? "") == "0001-a" && (ran.get(1) !? "") == "0002-b")
+    assert((ran.get(0) ! "") == "0001-a" && (ran.get(1) ! "") == "0002-b")
 }
 
 test "Splitting bodies, block comments and dollar quotes" {

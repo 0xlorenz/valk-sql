@@ -140,7 +140,7 @@ class PoolEntry {
     /// Gives a connection back. One beyond `max_idle`, past `max_lifetime_ms`, or returned to a
     /// closed pool is closed instead of kept. Calling `put` twice for the same checkout is ignored.
     + fn put(db: Db) {
-        let entry = this.take_active(db) ?! return
+        let entry = this.take_active(db) ?? return
         if this.in_use > 0 : this.in_use--
         let lifetime_over = this.max_lifetime_ms > 0 && pool_expired(entry.created_us, time.mono_us(), this.max_lifetime_ms)
         if this.closed || lifetime_over || this.idle.length >= this.max_idle {
@@ -157,7 +157,7 @@ class PoolEntry {
     /// Discards a broken or errored connection instead of returning it to the idle list,
     /// closing it and freeing its pool slot for waiting callers.
     + fn discard(db: Db) {
-        let entry = this.take_active(db) ?! return
+        let entry = this.take_active(db) ?? return
         if this.in_use > 0 : this.in_use--
         entry.db.close()
         this.drop()

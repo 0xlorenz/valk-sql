@@ -94,7 +94,7 @@
         let named_values = values ?? no_named_values
         let known = this.statements
         if isset(known) {
-            let seen = known.get(statement) !? null
+            let seen = known.get(statement) ! null
             if isset(seen) {
                 let names = seen.names
                 if names.length == 0 : return (seen.text, no_values)
@@ -123,10 +123,10 @@
 
     // Keeps a statement whose values were all single, with the names in the order they were taken
     - fn remember(statement: String, text: String, names: Array[String]) {
-        let known = this.statements ?? <{
+        let known = this.statements ?? {
             let created = Map[NamedStatement]{}
             this.statements = created
-            return created
+            <- created
         }
         // A program that builds its statements from input would fill it without end
         if known.length >= STATEMENT_CACHE : known.clear()

@@ -77,7 +77,7 @@ class FakeRows is sql.Rows {
     + fn next(row: Map[sql.Value]) bool !sql.Error {
         if this.at >= this.rows.length : return false
         row.clear()
-        let source = this.rows.get(this.at++) !? .{}
+        let source = this.rows.get(this.at++) ! .{}
         each source as value, column {
             row.set(column, value)
         }
