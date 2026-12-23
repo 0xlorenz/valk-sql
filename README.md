@@ -439,3 +439,7 @@ wrapping itself. `example/main.valk` has a working one in about forty lines.
 `make test` runs the suite, which needs no database: the tests drive a fake driver.
 `make example` runs the example, `make lint` checks the sources and `make docs` regenerates the
 API documentation.
+
+## License
+
+[MIT](LICENSE).
