@@ -26,7 +26,7 @@ fn main() {
     // Reading
     let rows = db.all("SELECT * FROM users WHERE age > :age", .{ "age" => 18 }) ! panic("%{E.message}")
     each rows as row {
-        println("user: " + (row.get("name") !? sql.Value.null()).to_string())
+        println("user: " + (row.get("name") ! sql.Value.null()).to_string())
     }
 
     // The builder writes the statement for whichever database is behind it
@@ -69,14 +69,14 @@ class MemoryDriver is sql.Driver {
             this.next_id++
             let row: Map[sql.Value] = .{}
             row.set("id", sql.Value.of_int(this.next_id))
-            row.set("name", args.get(0) !? sql.Value.null())
-            row.set("age", args.get(1) !? sql.Value.null())
+            row.set("name", args.get(0) ! sql.Value.null())
+            row.set("age", args.get(1) ! sql.Value.null())
             this.rows.append(row)
             return 1
         }
         if statement.starts_with("UPDATE users SET age") {
             each this.rows as row {
-                row.set("age", sql.Value.of_int((row.get("age") !? sql.Value.null()).to_int() + 1))
+                row.set("age", sql.Value.of_int((row.get("age") ! sql.Value.null()).to_int() + 1))
             }
             return this.rows.length
         }
@@ -108,7 +108,7 @@ class MemoryRows is sql.Rows {
     + fn next(row: Map[sql.Value]) bool !sql.Error {
         if this.at >= this.rows.length : return false
         row.clear()
-        let source = this.rows.get(this.at++) !? .{}
+        let source = this.rows.get(this.at++) ! .{}
         each source as value, column {
             row.set(column, value)
         }

@@ -1,16 +1,41 @@
 use valk.time
+use valk.crypto
+use valk.fs
 
-/// One migration: a name and the statements it runs.
+/// One migration: a name and the statements it runs (up, and optionally down).
 + class Migration {
     /// The name, which is also the order they run in. A timestamp in front keeps them in order,
     /// as in `0001-users.sql` or `20260918-add-index.sql`.
     + name: String
-    /// The statements, separated by `;`.
+    /// The up statements, separated by `;`.
     + sql: String
+    /// Optional down (rollback) statements, separated by `;`.
+    + down_sql: String ("")
     /// Whether to wrap this migration in a transaction (true by default). Set to false for
     /// statements that cannot run inside a transaction, such as Postgres `CREATE INDEX CONCURRENTLY`
     /// or `ALTER TYPE ... ADD VALUE`.
     + transactional: bool (true)
+}
+
+/// Status of one migration reported by `Migrator.status()`.
++ class MigrationStatus {
+    + name: String
+    + applied: bool (false)
+    + applied_at: String ("")
+    + checksum: String ("")
+    + checksum_match: bool (true)
+    + has_down: bool (false)
+}
+
+/// Computes the SHA-256 hex checksum of a migration's SQL text.
++ fn migration_checksum(sql: local &[u8]) String {
+    return crypto.sha256_hex(sql)
+}
+
+class AppliedRecord {
+    name: String
+    applied_at: String ("")
+    checksum: String ("")
 }
 
 /// Runs the migrations a database still needs, and remembers which it has run.
@@ -20,6 +45,11 @@ use valk.time
 /// so one that fails halfway leaves nothing behind on a database with transactional DDL (SQLite
 /// and Postgres; MySQL commits each schema change on its own). Use `add_no_transaction` for
 /// statements that cannot run inside a transaction.
+///
+/// Supports reversible up/down migrations (`add_reversible`, `migrate_up`, `migrate_down`,
+/// `rollback`, `migrate_to`, `-- +migrate Up` / `-- +migrate Down` sections, and `.up.sql` /
+/// `.down.sql` pairs), SHA-256 checksum verification (`verify`, `verify_checksums`), directory
+/// loading (`add_dir`), and advisory/custom lock hooks (`with_lock`, `use_advisory_lock`).
 ///
 /// ```valk
 /// let migrator = sql.Migrator.new(db)
@@ -34,6 +64,13 @@ use valk.time
     + table: String ("schema_migrations")
     /// The migrations, in the order they were added; they run sorted by name.
     ~ migrations: Array[Migration] (.{})
+    /// When true, `migrate` / `migrate_up` / `migrate_to` verify stored SHA-256 checksums of
+    /// already-applied migrations before running new ones.
+    + verify_checksums: bool (false)
+    /// Optional lock hook called before running migrations (e.g. advisory lock).
+    + lock: ?fn(Db)(!Error) (null)
+    /// Optional unlock hook called after migrations finish or fail.
+    + unlock: ?fn(Db)(!Error) (null)
 
     /// Creates a migrator for a database.
     + static fn new(db: Db, table: String ("schema_migrations")) Migrator {
@@ -41,31 +78,108 @@ use valk.time
     }
 
     /// Adds one migration. Set `transactional` to false to run outside a transaction.
-    + fn add(name: String, sql: String, transactional: bool (true)) SELF {
-        this.migrations.append(Migration { name: name, sql: sql, transactional: transactional })
+    + fn add(name: String, sql: String, transactional: bool (true), down_sql: String ("")) SELF {
+        this.migrations.append(Migration { name: name, sql: sql, down_sql: down_sql, transactional: transactional })
         return this
+    }
+
+    /// Adds one reversible migration with explicit `up_sql` and `down_sql`.
+    + fn add_reversible(name: String, up_sql: String, down_sql: String, transactional: bool (true)) SELF {
+        return this.add(name, up_sql, transactional, down_sql)
     }
 
     /// Adds one migration that runs outside a transaction (e.g. Postgres `CREATE INDEX CONCURRENTLY`
     /// or SQLite `PRAGMA foreign_keys = OFF`).
-    + fn add_no_transaction(name: String, sql: String) SELF {
-        return this.add(name, sql, false)
+    + fn add_no_transaction(name: String, sql: String, down_sql: String ("")) SELF {
+        return this.add(name, sql, false, down_sql)
+    }
+
+    /// Configures custom lock/unlock hooks acquired around `migrate`, `migrate_up`, `migrate_down`,
+    /// `rollback`, and `migrate_to`.
+    + fn with_lock(lock: fn(Db)(!Error), unlock: fn(Db)(!Error)) SELF {
+        this.lock = lock
+        this.unlock = unlock
+        return this
+    }
+
+    /// Configures a dialect-aware database advisory lock (`pg_advisory_lock` on Postgres,
+    /// `GET_LOCK` on MySQL, no-op on SQLite).
+    + fn use_advisory_lock(lock_id: int (7391847261)) SELF {
+        let id = lock_id
+        this.lock = fn(db: Db) !Error {
+            if db.dialect == Dialect.postgres {
+                db.driver.exec("SELECT pg_advisory_lock($1)", Array[Value]{ Value.of_int(id) }) !>
+            } else if db.dialect == Dialect.mysql {
+                let row = db.one_raw("SELECT GET_LOCK(?, 30) AS locked", Array[Value]{ Value.of("valk_sql_migrate_%{id}") }) !>
+                let ok = first_value(row).to_int()
+                if ok != 1 : throw .busy("Failed to acquire MySQL migration advisory lock", "", "")
+            }
+        }
+        this.unlock = fn(db: Db) !Error {
+            if db.dialect == Dialect.postgres {
+                db.driver.exec("SELECT pg_advisory_unlock($1)", Array[Value]{ Value.of_int(id) }) !>
+            } else if db.dialect == Dialect.mysql {
+                db.driver.exec("SELECT RELEASE_LOCK(?)", Array[Value]{ Value.of("valk_sql_migrate_%{id}") }) !>
+            }
+        }
+        return this
     }
 
     /// Adds every file of a map of name to contents, sorted by name.
     ///
     /// `#embed_dir("migrations")` gives exactly that map, so the files travel inside the
-    /// program and no directory has to exist where it runs.
+    /// program and no directory has to exist where it runs. Paired `name.up.sql` / `name.down.sql`
+    /// files are combined into one reversible migration `name`, and single files containing
+    /// `-- +migrate Down` or `-- migrate:down` are split into up and down sections automatically.
     + fn add_many(files: Map[String]) SELF {
         let names: Array[String] = .{}
+        let up_files: Map[String] = .{}
+        let down_files: Map[String] = .{}
+        let plain_files: Map[String] = .{}
         each files as content, name {
-            names.append(name)
+            if name.ends_with(".up.sql") {
+                let base = name.range(0, name.length - 7)
+                up_files.set(base, content)
+                if !names.contains(base) : names.append(base)
+            } else if name.ends_with(".down.sql") {
+                let base = name.range(0, name.length - 9)
+                down_files.set(base, content)
+                if !names.contains(base) : names.append(base)
+            } else {
+                plain_files.set(name, content)
+                names.append(name)
+            }
         }
         names.sort()
         each names as name {
-            this.add(name, files.get(name) ! "")
+            if up_files.has(name) || down_files.has(name) {
+                let up_sql = up_files.get(name) ! ""
+                let down_sql = down_files.get(name) ! ""
+                this.add(name, up_sql, true, down_sql)
+            } else {
+                let raw = plain_files.get(name) ! ""
+                let up_sql, down_sql = split_up_down(raw)
+                this.add(name, up_sql, true, down_sql)
+            }
         }
         return this
+    }
+
+    /// Loads all `.sql` files from directory `path` and adds them via `add_many`.
+    + fn add_dir(path: String) SELF !Error {
+        let dir = fs.read_dir(path) ! throw .error("Failed to read migration directory '" + path + "'", "", "")
+        defer dir.close() _
+        let files: Map[String] = .{}
+        while true {
+            let entry = dir.next() ! throw .error("Failed to iterate migration directory '" + path + "'", "", "")
+            if !isset(entry) : break
+            if !entry.ends_with(".sql") : continue
+            let full = path.ends_with("/") ? (path + entry) : (path + "/" + entry)
+            if !fs.is_file(full) : continue
+            let content = fs.read(full) ! throw .error("Failed to read migration file '" + full + "'", "", "")
+            files.set(entry, content)
+        }
+        return this.add_many(files)
     }
 
     /// Returns the names that have run, oldest first.
@@ -92,20 +206,217 @@ use valk.time
         return names
     }
 
+    /// Returns detailed status for every registered (and applied) migration, ordered by name.
+    + fn status() Array[MigrationStatus] !Error {
+        this.check_duplicates() !>
+        let table = this.table_name() !>
+        this.ensure_table(table) !>
+        let records = this.applied_records(table) !>
+        let rec_map: Map[AppliedRecord] = .{}
+        each records as rec : rec_map.set(rec.name, rec)
+
+        let out: Array[MigrationStatus] = .{}
+        let seen: Map[bool] = .{}
+        each this.in_order() as m {
+            seen.set(m.name, true)
+            let expected = migration_checksum(m.sql)
+            let rec = rec_map.get(m.name) ! null
+            if isset(rec) {
+                let matches = rec.checksum.length == 0 || rec.checksum == expected
+                out.append(MigrationStatus {
+                    name: m.name
+                    applied: true
+                    applied_at: rec.applied_at
+                    checksum: rec.checksum.length > 0 ? rec.checksum : expected
+                    checksum_match: matches
+                    has_down: trim_space(m.down_sql).length > 0
+                })
+            } else {
+                out.append(MigrationStatus {
+                    name: m.name
+                    applied: false
+                    checksum: expected
+                    checksum_match: true
+                    has_down: trim_space(m.down_sql).length > 0
+                })
+            }
+        }
+        // Include any applied migrations in the database no longer registered locally
+        each records as rec {
+            if seen.has(rec.name) : continue
+            out.append(MigrationStatus {
+                name: rec.name
+                applied: true
+                applied_at: rec.applied_at
+                checksum: rec.checksum
+                checksum_match: true
+                has_down: false
+            })
+        }
+        return out
+    }
+
+    /// Verifies that every applied migration whose checksum was recorded still matches its
+    /// registered SQL text. Throws `.error` on mismatch.
+    + fn verify() !Error {
+        this.check_duplicates() !>
+        let table = this.table_name() !>
+        this.ensure_table(table) !>
+        this.verify_applied(table) !>
+    }
+
     /// Runs every migration that has not run yet, and returns their names.
     ///
     /// A migration that fails stops the run and throws; the ones before it stay applied.
     + fn migrate() Array[String] !Error {
+        return this.migrate_up(0) !>
+    }
+
+    /// Runs pending migrations, stopping after `steps` migrations (`0` runs all pending).
+    + fn migrate_up(steps: uint (0)) Array[String] !Error {
         this.check_duplicates() !>
         let table = this.table_name() !>
+        this.acquire_lock() !>
+        defer this.release_lock()
+        if this.verify_checksums {
+            this.ensure_table(table) !>
+            this.verify_applied(table) !>
+        }
         let done = this.applied_set() !>
         let ran: Array[String] = .{}
         each this.in_order() as migration {
             if done.has(migration.name) : continue
+            if steps > 0 && ran.length >= steps : break
             this.run_one(migration, table) !>
             ran.append(migration.name)
         }
         return ran
+    }
+
+    /// Rolls back the last `steps` applied migrations in reverse order (`0` rolls back all).
+    /// Returns the names of the rolled-back migrations in the order they were rolled back.
+    + fn migrate_down(steps: uint (1)) Array[String] !Error {
+        this.check_duplicates() !>
+        let table = this.table_name() !>
+        this.acquire_lock() !>
+        defer this.release_lock()
+        let applied_list = this.applied() !>
+        let by_name: Map[Migration] = .{}
+        each this.migrations as m : by_name.set(m.name, m)
+
+        let rolled: Array[String] = .{}
+        let idx = applied_list.length
+        while idx > 0 {
+            if steps > 0 && rolled.length >= steps : break
+            idx--
+            let name = applied_list.get(idx) ! continue
+            let m = by_name.get(name) ! {
+                throw .error("Cannot roll back unknown migration '" + name + "'", "", "")
+            }
+            if trim_space(m.down_sql).length == 0 {
+                throw .error("Migration '" + name + "' has no down SQL for rollback", "", "")
+            }
+            this.run_down_one(m, table) !>
+            rolled.append(name)
+        }
+        return rolled
+    }
+
+    /// Alias for `migrate_down(steps)`.
+    + fn rollback(steps: uint (1)) Array[String] !Error {
+        return this.migrate_down(steps) !>
+    }
+
+    /// Migrates up or down to reach `target` migration name. Pass `""` to roll back all applied
+    /// migrations. Returns the names of migrations applied or rolled back.
+    + fn migrate_to(target: String) Array[String] !Error {
+        this.check_duplicates() !>
+        if target.length > 0 {
+            let found = false
+            each this.migrations as m {
+                if m.name == target {
+                    found = true
+                    break
+                }
+            }
+            if !found : throw .error("Unknown target migration '" + target + "'", "", "")
+        }
+        let table = this.table_name() !>
+        this.acquire_lock() !>
+        defer this.release_lock()
+        if this.verify_checksums {
+            this.ensure_table(table) !>
+            this.verify_applied(table) !>
+        }
+        let applied_list = this.applied() !>
+        let done: Map[bool] = .{}
+        each applied_list as name : done.set(name, true)
+        let by_name: Map[Migration] = .{}
+        each this.migrations as m : by_name.set(m.name, m)
+
+        let changed: Array[String] = .{}
+        // Roll back applied migrations strictly after `target` (or all if target == "")
+        let idx = applied_list.length
+        while idx > 0 {
+            idx--
+            let name = applied_list.get(idx) ! continue
+            if target.length > 0 && name <= target : break
+            let m = by_name.get(name) ! {
+                throw .error("Cannot roll back unknown migration '" + name + "'", "", "")
+            }
+            if trim_space(m.down_sql).length == 0 {
+                throw .error("Migration '" + name + "' has no down SQL for rollback", "", "")
+            }
+            this.run_down_one(m, table) !>
+            changed.append(name)
+        }
+        if target.length == 0 : return changed
+
+        // Apply pending migrations up to and including `target`
+        each this.in_order() as m {
+            if m.name > target : break
+            if done.has(m.name) : continue
+            this.run_one(m, table) !>
+            changed.append(m.name)
+        }
+        return changed
+    }
+
+    fn acquire_lock() !Error {
+        let lock_fn = this.lock
+        if isset(lock_fn) : lock_fn(this.db) !>
+    }
+
+    fn release_lock() {
+        let unlock_fn = this.unlock
+        if isset(unlock_fn) : unlock_fn(this.db) _
+    }
+
+    fn applied_records(table: String) Array[AppliedRecord] !Error {
+        let rows = this.db.all_raw("SELECT name, applied_at, checksum FROM " + table + " ORDER BY name") !>
+        let out: Array[AppliedRecord] = .{}
+        each rows as row {
+            out.append(AppliedRecord {
+                name: (row.get("name") ! Value.null()).to_string()
+                applied_at: (row.get("applied_at") ! Value.null()).to_string()
+                checksum: (row.get("checksum") ! Value.null()).to_string()
+            })
+        }
+        return out
+    }
+
+    fn verify_applied(table: String) !Error {
+        let records = this.applied_records(table) !>
+        let by_name: Map[Migration] = .{}
+        each this.migrations as m : by_name.set(m.name, m)
+        each records as rec {
+            if rec.checksum.length == 0 : continue
+            let m = by_name.get(rec.name) ! continue
+            let expected = migration_checksum(m.sql)
+            if rec.checksum != expected {
+                throw .error("Checksum mismatch for migration '" + rec.name + "': expected " + expected + ", database has " + rec.checksum, "", "")
+            }
+        }
     }
 
     fn applied_set() Map[bool] !Error {
@@ -142,9 +453,13 @@ use valk.time
     fn run_one(migration: Migration, table: String) !Error {
         let db = this.db
         let insert_sql = db.dialect == Dialect.postgres
-            ? "INSERT INTO " + table + " (name, applied_at) VALUES ($1, $2)"
-            : "INSERT INTO " + table + " (name, applied_at) VALUES (?, ?)"
-        let insert_args = Array[Value]{ Value.of(migration.name), Value.of(time.DateTime.now().to_iso8601()) }
+            ? "INSERT INTO " + table + " (name, applied_at, checksum) VALUES ($1, $2, $3)"
+            : "INSERT INTO " + table + " (name, applied_at, checksum) VALUES (?, ?, ?)"
+        let insert_args = Array[Value]{
+            Value.of(migration.name)
+            Value.of(time.DateTime.now().to_iso8601())
+            Value.of(migration_checksum(migration.sql))
+        }
 
         if !migration.transactional {
             each split_statements(migration.sql, db.dialect) as statement {
@@ -173,9 +488,75 @@ use valk.time
         }
     }
 
-    fn ensure_table(table: String) !Error {
-        this.db.driver.exec("CREATE TABLE IF NOT EXISTS " + table + " (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(40) NOT NULL)", no_values) !>
+    fn run_down_one(migration: Migration, table: String) !Error {
+        let db = this.db
+        let del_sql = db.dialect == Dialect.postgres
+            ? "DELETE FROM " + table + " WHERE name = $1"
+            : "DELETE FROM " + table + " WHERE name = ?"
+        let del_args = Array[Value]{ Value.of(migration.name) }
+
+        if !migration.transactional {
+            each split_statements(migration.down_sql, db.dialect) as statement {
+                db.driver.exec(statement, no_values) ! {
+                    throw migration_error(E, "Rollback of migration '" + migration.name + "' failed: " + E.message, statement)
+                }
+            }
+            db.driver.exec(del_sql, del_args) !>
+            return
+        }
+
+        db.begin() !>
+        each split_statements(migration.down_sql, db.dialect) as statement {
+            db.driver.exec(statement, no_values) ! {
+                db.rollback() _
+                throw migration_error(E, "Rollback of migration '" + migration.name + "' failed: " + E.message, statement)
+            }
+        }
+        db.driver.exec(del_sql, del_args) ! {
+            db.rollback() _
+            throw E
+        }
+        db.commit() ! {
+            db.rollback() _
+            throw E
+        }
     }
+
+    fn ensure_table(table: String) !Error {
+        this.db.driver.exec("CREATE TABLE IF NOT EXISTS " + table + " (name VARCHAR(255) PRIMARY KEY, applied_at VARCHAR(40) NOT NULL, checksum VARCHAR(64) NOT NULL DEFAULT '')", no_values) !>
+    }
+}
+
+// Splits a single migration file containing `-- +migrate Up` / `-- +migrate Down` (or
+// `-- migrate:up` / `-- migrate:down`) into `(up_sql, down_sql)`. Plain files return `(sql, "")`.
+fn split_up_down(sql: String) (String, String) {
+    let up = ByteBuffer.new(sql.length)
+    let down = ByteBuffer.new(64)
+    let in_down = false
+    let found_marker = false
+    let i: uint = 0
+    let len = sql.length
+    while i < len {
+        let line_start = i
+        while i < len && sql[i] != '\n' : i++
+        let line_end = i
+        if i < len && sql[i] == '\n' : i++
+        let trimmed = trim_space(sql.range(line_start, line_end - line_start))
+        if trimmed.equals_ignore_ascii_case("-- +migrate down") || trimmed.equals_ignore_ascii_case("-- migrate:down") {
+            in_down = true
+            found_marker = true
+            continue
+        }
+        if trimmed.equals_ignore_ascii_case("-- +migrate up") || trimmed.equals_ignore_ascii_case("-- migrate:up") {
+            in_down = false
+            found_marker = true
+            continue
+        }
+        if in_down : down.write(sql.view(line_start, i - line_start))
+        else : up.write(sql.view(line_start, i - line_start))
+    }
+    if !found_marker : return (sql, "")
+    return (up.into_string(), down.into_string())
 }
 
 // `String.trim` removes copies of a whole string, so whitespace is trimmed byte by byte
@@ -210,7 +591,7 @@ fn split_statements(sql: String, dialect: Dialect (Dialect.sqlite)) Array[String
             // Line comments (`--` and MySQL `#`) are left out; everything else is kept as it is
             let is_line_comment = sql[i] == '-' || (dialect == Dialect.mysql && sql[i] == '#')
             if !is_line_comment {
-                while i < skipped : current.write_byte(sql[i++])
+                current.write(sql.view(i, skipped - i))
             }
             i = skipped
             continue

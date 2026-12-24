@@ -9,6 +9,8 @@ use valk.json
 /// - `$tag(sql: "col_name")` matches column `col_name` instead of the field name.
 /// - `$tag(sql: "-")` skips the field and uses its default value.
 /// - `$tag(omitempty)` allows missing or `NULL` columns when the field has a default.
+/// - `$tag(inline)` (or `$tag(sql: "inline")`) flattens a nested struct/class into the parent row,
+///   optionally prefixed with `$tag(sql_prefix: "addr_")`.
 ///
 /// `sql` tags are independent of `json` tags: if no `sql` tag is present, the field name is used.
 ///
@@ -16,40 +18,293 @@ use valk.json
 /// Pass `bool_columns` if a column holds text booleans (such as `"true"` or `"yes"`) or other
 /// non-zero integers.
 ///
-/// Types with `from_json_value` / `from_json_value_auto` (such as `Uuid`, `Ulid`, `Decimal`) and
-/// nested JSON columns (`json.Value`, arrays, maps, nested classes/structs stored as JSON text)
-/// are decoded automatically.
-///
-/// ```valk
-/// class User {
-///     id: uint
-///     full_name: String $tag(sql: "full_name")
-///     nickname: ?String
-///     cached: String ("") $tag(sql: "-")
-/// }
-///
-/// let row = db.one("SELECT * FROM users WHERE id = :id", .{ "id" => 1 }) ! panic("%{E.message}")
-/// if isset(row) {
-///     let user = sql.row_to[User](row) ! panic("%{E.message}")
-///     println(user.full_name)
-/// }
-/// ```
+/// Types with `from_sql_value`, `from_json_value` / `from_json_value_auto` (such as `Uuid`,
+/// `Ulid`, `Decimal`), and nested JSON columns (`json.Value`, arrays, maps, non-inline nested
+/// classes/structs stored as JSON text) are decoded automatically.
 + fn row_to[T](row: Map[Value], bool_columns: ?Array[String] (null)) T !Error {
-    return row_to_inner[T](row, bool_columns) !>
+    return row_to_prefixed[T](row, "", bool_columns) !>
 }
 
 /// Reads every row into a class or struct of your own, as `row_to` does for one.
 + fn rows_to[T](rows: Array[Map[Value]], bool_columns: ?Array[String] (null)) Array[T] !Error {
     let out = Array[T].new(rows.length)
     each rows as row {
-        out.append(row_to[T](row, bool_columns) !>)
+        out.append(row_to_prefixed[T](row, "", bool_columns) !>)
     }
     return out
 }
 
-// Streaming scan helpers used by Db/Tx/Statement/Query `all_to`, `one_to`, `each_to`.
-// Reuse a single `Map[Value]` across all rows instead of allocating one map per row.
-fn scan_all[T](rows: Rows, bool_columns: ?Array[String]) Array[T] !Error {
+/// Reusable scanner for type `T` that caches column-to-field mappings, boolean column flags, and
+/// scratch row/value buffers across rows and queries.
+///
+/// When `Rows` also implements `ColumnarRows`, column names are resolved to array indices once
+/// per result layout and rows are scanned by O(1) index without per-row `Map[Value]` hashing.
++ class RowScanner[T] {
+    bool_columns: ?Array[String] (null)
+    row_buf: Map[Value] (.{})
+    val_buf: Array[Value] (.{})
+    field_cols: Array[String] (.{})
+    field_is_bool: Array[bool] (.{})
+    col_indices: Array[int] (.{})
+    cached_cols: Array[String] (.{})
+    bound: bool (false)
+
+    /// Creates a reusable scanner for `T`.
+    + static fn new(bool_columns: ?Array[String] (null)) RowScanner[T] {
+        #if !T.$nonnull.$is_structural
+        #error "RowScanner requires a class or struct type"
+        #else
+        let cols = Array[String]{}
+        collect_field_columns[T.$nonnull]("", cols)
+        let flags = Array[bool].new(cols.length)
+        each cols as col {
+            flags.append(isset(bool_columns) && bool_columns.contains(col))
+        }
+        return RowScanner[T] {
+            bool_columns: bool_columns
+            field_cols: cols
+            field_is_bool: flags
+        }
+        #end
+    }
+
+    /// Clears cached column-to-field index bindings and scratch buffers.
+    + fn reset() {
+        this.bound = false
+        this.col_indices.clear()
+        this.cached_cols.clear()
+        this.row_buf.clear()
+        this.val_buf.clear()
+    }
+
+    /// Binds `columns` to field indices once; subsequent `scan_values` calls read fields in O(1)
+    /// by array index without hashing column names.
+    + fn bind(columns: Array[String]) {
+        this.bind_columns(columns)
+    }
+
+    /// Scans one positional value slice matching the column order last passed to `bind`.
+    + fn scan_values(values: Array[Value]) T !Error {
+        let cursor: uint = 0
+        return scan_indexed[T](values, this.col_indices, &cursor, this.cached_cols, this.field_cols, this.field_is_bool) !>
+    }
+
+    /// Scans one already-materialized `Map[Value]` row into `T`.
+    + fn scan_row(row: Map[Value]) T !Error {
+        let cursor: uint = 0
+        return row_to_fast[T](row, "", this.field_is_bool, &cursor) !>
+    }
+
+    /// Scans every remaining row of `rows` into an `Array[T]` and closes `rows`.
+    + fn scan_all(rows: Rows) Array[T] !Error {
+        let out: Array[T] = .{}
+        let row = this.row_buf
+        while true {
+            let found = rows.next(row) ! {
+                rows.close()
+                throw E
+            }
+            if !found : break
+            let cursor: uint = 0
+            let item = row_to_fast[T](row, "", this.field_is_bool, &cursor) ! {
+                rows.close()
+                throw E
+            }
+            out.append(item)
+        }
+        rows.close()
+        return out
+    }
+
+    /// Scans the first row of `rows` into `T` and closes `rows`. Returns null when there is no row.
+    + fn scan_optional(rows: Rows) ?T !Error {
+        let row = this.row_buf
+        let found = rows.next(row) ! {
+            rows.close()
+            throw E
+        }
+        rows.close()
+        if !found : return null
+        let cursor: uint = 0
+        return row_to_fast[T](row, "", this.field_is_bool, &cursor) !>
+    }
+
+    /// Scans the first row of `rows` into `T` and closes `rows`. Throws `.error` when no row exists.
+    + fn scan_one(rows: Rows) T !Error {
+        let item = this.scan_optional(rows) !>
+        if !isset(item) : throw .error("No rows returned", "", "")
+        return item
+    }
+
+    /// Zero-array streaming scan: decodes each row into `T` and passes it to `handler`, stopping
+    /// early when `handler` returns false. Closes `rows` and returns how many rows were seen.
+    + fn each_row(rows: Rows, handler: local fn(T)(bool !Error)) uint !Error {
+        let seen: uint = 0
+        let row = this.row_buf
+        while true {
+            let found = rows.next(row) ! {
+                rows.close()
+                throw E
+            }
+            if !found : break
+            let cursor: uint = 0
+            let item = row_to_fast[T](row, "", this.field_is_bool, &cursor) ! {
+                rows.close()
+                throw E
+            }
+            seen++
+            let carry_on = handler(item) ! {
+                rows.close()
+                throw E
+            }
+            if !carry_on : break
+        }
+        rows.close()
+        return seen
+    }
+
+    /// High-performance columnar scan: maps `rows.column_names()` to field indices once and scans
+    /// every row by O(1) index without `Map[Value]` allocation or hashing.
+    + fn scan_columnar_all(rows: ColumnarRows) Array[T] !Error {
+        this.bind_columns(rows.column_names())
+        let out: Array[T] = .{}
+        let vals = this.val_buf
+        while true {
+            let found = rows.next_values(vals) ! {
+                rows.close()
+                throw E
+            }
+            if !found : break
+            let cursor: uint = 0
+            let item = scan_indexed[T](vals, this.col_indices, &cursor, this.cached_cols, this.field_cols, this.field_is_bool) ! {
+                rows.close()
+                throw E
+            }
+            out.append(item)
+        }
+        rows.close()
+        return out
+    }
+
+    /// High-performance columnar scan of the first row into `T`, or null when empty.
+    + fn scan_columnar_optional(rows: ColumnarRows) ?T !Error {
+        this.bind_columns(rows.column_names())
+        let vals = this.val_buf
+        let found = rows.next_values(vals) ! {
+            rows.close()
+            throw E
+        }
+        rows.close()
+        if !found : return null
+        let cursor: uint = 0
+        return scan_indexed[T](vals, this.col_indices, &cursor, this.cached_cols, this.field_cols, this.field_is_bool) !>
+    }
+
+    /// High-performance columnar scan of the first row into `T`. Throws when no row exists.
+    + fn scan_columnar_one(rows: ColumnarRows) T !Error {
+        let item = this.scan_columnar_optional(rows) !>
+        if !isset(item) : throw .error("No rows returned", "", "")
+        return item
+    }
+
+    /// High-performance zero-array columnar streaming scan.
+    + fn each_columnar_row(rows: ColumnarRows, handler: local fn(T)(bool !Error)) uint !Error {
+        this.bind_columns(rows.column_names())
+        let seen: uint = 0
+        let vals = this.val_buf
+        while true {
+            let found = rows.next_values(vals) ! {
+                rows.close()
+                throw E
+            }
+            if !found : break
+            let cursor: uint = 0
+            let item = scan_indexed[T](vals, this.col_indices, &cursor, this.cached_cols, this.field_cols, this.field_is_bool) ! {
+                rows.close()
+                throw E
+            }
+            seen++
+            let carry_on = handler(item) ! {
+                rows.close()
+                throw E
+            }
+            if !carry_on : break
+        }
+        rows.close()
+        return seen
+    }
+
+    // Recomputes field -> column index mapping only when the column layout changes
+    fn bind_columns(cols: Array[String]) {
+        if this.bound && same_strings(this.cached_cols, cols) : return
+        this.cached_cols.clear()
+        each cols as c : this.cached_cols.append(c)
+        this.col_indices.clear()
+        let col_map: Map[int] = .{}
+        each cols as c, idx : col_map.set(c, idx.to(int))
+        each this.field_cols as col_name {
+            let found = col_map.get(col_name) ! -1
+            this.col_indices.append(found)
+        }
+        this.bound = true
+    }
+}
+
+/// Streams every row of `rows` into `Array[T]` and closes `rows`.
++ fn scan_all[T](rows: Rows, bool_columns: ?Array[String] (null)) Array[T] !Error {
+    let scanner = RowScanner[T].new(bool_columns)
+    return scanner.scan_all(rows) !>
+}
+
+/// Scans the first row of `rows` into `T` and closes `rows`, returning null when empty.
++ fn scan_optional[T](rows: Rows, bool_columns: ?Array[String] (null)) ?T !Error {
+    let scanner = RowScanner[T].new(bool_columns)
+    return scanner.scan_optional(rows) !>
+}
+
+/// Scans the first row of `rows` into `T` and closes `rows`. Throws when no row exists.
++ fn scan_one[T](rows: Rows, bool_columns: ?Array[String] (null)) T !Error {
+    let scanner = RowScanner[T].new(bool_columns)
+    return scanner.scan_one(rows) !>
+}
+
+/// Zero-array streaming scan of `rows` into `T`, passing each item to `handler` and stopping
+/// early when `handler` returns false. Closes `rows` and returns how many rows were seen.
++ fn each_row[T](rows: Rows, handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    let scanner = RowScanner[T].new(bool_columns)
+    return scanner.each_row(rows, handler) !>
+}
+
+/// Scans the first column of the first row of `rows` directly into scalar type `T` (e.g. `int`,
+/// `uint`, `String`, `bool`, `?String`, `Value`, or a custom `from_sql_value` type) and closes
+/// `rows`. Returns null if `T` is nullable and no row exists; otherwise throws on empty result.
++ fn scan_scalar[T](rows: Rows, bool_columns: ?Array[String] (null)) T !Error {
+    let row: Map[Value] = .{}
+    let found = rows.next(row) ! {
+        rows.close()
+        throw E
+    }
+    rows.close()
+    if !found {
+        #if T.$is_nullable
+        return null
+        #else
+        throw .error("No rows returned", "", "")
+        #end
+    }
+    each row as cell, col_name {
+        let is_bool_col = isset(bool_columns) && bool_columns.contains(col_name)
+        return sql_value_to[T](cell, col_name, col_name, is_bool_col, row, null) !>
+    }
+    #if T.$is_nullable
+    return null
+    #else
+    throw .error("Row has no columns", "", "")
+    #end
+}
+
+/// Scans the first column of every row of `rows` into `Array[T]` and closes `rows`.
++ fn scan_scalars[T](rows: Rows, bool_columns: ?Array[String] (null)) Array[T] !Error {
     let out: Array[T] = .{}
     let row: Map[Value] = .{}
     while true {
@@ -58,49 +313,24 @@ fn scan_all[T](rows: Rows, bool_columns: ?Array[String]) Array[T] !Error {
             throw E
         }
         if !found : break
-        let item = row_to_inner[T](row, bool_columns) ! {
-            rows.close()
-            throw E
+        let got = false
+        each row as cell, col_name {
+            let is_bool_col = isset(bool_columns) && bool_columns.contains(col_name)
+            let item = sql_value_to[T](cell, col_name, col_name, is_bool_col, row, null) ! {
+                rows.close()
+                throw E
+            }
+            out.append(item)
+            got = true
+            break
         }
-        out.append(item)
+        if !got {
+            rows.close()
+            throw .error("Row has no columns", "", "")
+        }
     }
     rows.close()
     return out
-}
-
-fn scan_one[T](rows: Rows, bool_columns: ?Array[String]) ?T !Error {
-    let row: Map[Value] = .{}
-    let found = rows.next(row) ! {
-        rows.close()
-        throw E
-    }
-    rows.close()
-    if !found : return null
-    return row_to_inner[T](row, bool_columns) !>
-}
-
-fn scan_each[T](rows: Rows, bool_columns: ?Array[String], handler: fn(T)(bool !Error)) uint !Error {
-    let row: Map[Value] = .{}
-    let seen: uint = 0
-    while true {
-        let found = rows.next(row) ! {
-            rows.close()
-            throw E
-        }
-        if !found : break
-        let item = row_to_inner[T](row, bool_columns) ! {
-            rows.close()
-            throw E
-        }
-        seen++
-        let carry_on = handler(item) ! {
-            rows.close()
-            throw E
-        }
-        if !carry_on : break
-    }
-    rows.close()
-    return seen
 }
 
 /// Converts a class or struct's fields into a `Map[Value]` for `insert_into(...).values(...)` or
@@ -110,6 +340,8 @@ fn scan_each[T](rows: Rows, bool_columns: ?Array[String], handler: fn(T)(bool !E
 /// - `$tag(sql: "col_name")` writes the field under `col_name` instead of the field name.
 /// - `$tag(sql: "-")` omits the field.
 /// - `$tag(omitempty)` omits the field when it is `null`, `0`, `false`, `""`, or nil.
+/// - `$tag(inline)` (or `$tag(sql: "inline")`) flattens a nested struct/class into the map,
+///   optionally prefixed with `$tag(sql_prefix: "addr_")`.
 ///
 /// ```valk
 /// db.insert_into("users").values(sql.values_of(user)).run() ! panic("%{E.message}")
@@ -119,21 +351,50 @@ fn scan_each[T](rows: Rows, bool_columns: ?Array[String], handler: fn(T)(bool !E
     #error "values_of requires a class or struct type"
     #else
     let out: Map[Value] = .{}
-    #if T.$is_nullable
-    if !isset(record) : return out
+    extract_values[T](record, "", true, out)
+    return out
     #end
+}
+
+/// Converts a class or struct's fields into a `Map[Value]` for named query parameters
+/// (`:name` / `@name`), including zero/false/empty fields even when tagged `$tag(omitempty)`.
+/// Respects `$tag(sql: ...)`, `$tag(sql: "-")`, `$tag(inline)`, and `$tag(sql_prefix: ...)`.
++ fn params_of[T](record: T) Map[Value] {
+    #if !T.$nonnull.$is_structural
+    #error "params_of requires a class or struct type"
+    #else
+    let out: Map[Value] = .{}
+    extract_values[T](record, "", false, out)
+    return out
+    #end
+}
+
+fn extract_values[T](record: T, prefix: String, respect_omitempty: bool, out: Map[Value]) {
+    #if T.$is_nullable
+    if !isset(record) : return
+    extract_values_nonnull[T.$nonnull](record, prefix, respect_omitempty, out)
+    #else
+    extract_values_nonnull[T](record, prefix, respect_omitempty, out)
+    #end
+}
+
+fn extract_values_nonnull[T](record: T, prefix: String, respect_omitempty: bool, out: Map[Value]) {
     #loop object record as prop
     #if prop.$tag("sql") != "-"
+    #if (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+    let sub_prefix = prefix.length > 0 ? (prefix + prop.$tag("sql_prefix", "")) : prop.$tag("sql_prefix", "")
+    extract_values(prop, sub_prefix, respect_omitempty, out)
+    #else
+    let col = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
     #if prop.$has_tag("omitempty")
-    if !sql_is_empty(prop) {
-        out.set(prop.$tag("sql", prop.name), field_to_sql_value(prop))
+    if !respect_omitempty || !sql_is_empty(prop) {
+        out.set(col, field_to_sql_value(prop))
     }
     #else
-    out.set(prop.$tag("sql", prop.name), field_to_sql_value(prop))
+    out.set(col, field_to_sql_value(prop))
     #end
     #end
     #end
-    return out
     #end
 }
 
@@ -143,11 +404,77 @@ fn scan_each[T](rows: Rows, bool_columns: ?Array[String], handler: fn(T)(bool !E
     return document
 }
 
-fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !Error {
-    #if !T.$nonnull.$is_structural
+fn collect_field_columns[T](prefix: String, out: Array[String]) {
+    #if T.$is_nullable
+    collect_field_columns[T.$nonnull](prefix, out)
+    #else
+    #loop properties T as prop
+    #if prop.$tag("sql") != "-"
+    #if (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+    let sub_prefix = prefix.length > 0 ? (prefix + prop.$tag("sql_prefix", "")) : prop.$tag("sql_prefix", "")
+    collect_field_columns[prop](sub_prefix, out)
+    #else
+    let col = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
+    out.append(col)
+    #end
+    #end
+    #end
+    #end
+}
+
+fn inline_has_any_column[T](row: Map[Value], prefix: String) bool {
+    #if T.$is_nullable
+    return inline_has_any_column[T.$nonnull](row, prefix)
+    #else
+    #loop properties T as prop
+    #if prop.$tag("sql") != "-"
+    #if (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+    let sub_prefix = prefix.length > 0 ? (prefix + prop.$tag("sql_prefix", "")) : prop.$tag("sql_prefix", "")
+    if inline_has_any_column[prop](row, sub_prefix) : return true
+    #else
+    let col = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
+    let cell = row.get(col) ! Value.null()
+    if !cell.is_null() : return true
+    #end
+    #end
+    #end
+    return false
+    #end
+}
+
+fn inline_indexed_has_any[T](values: Array[Value], col_indices: Array[int], start: uint) (bool, uint) {
+    #if T.$is_nullable
+    return inline_indexed_has_any[T.$nonnull](values, col_indices, start)
+    #else
+    let idx = start
+    let found = false
+    #loop properties T as prop
+    #if prop.$tag("sql") != "-"
+    #if (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+    let sub_found, sub_next = inline_indexed_has_any[prop](values, col_indices, idx)
+    if sub_found : found = true
+    idx = sub_next
+    #else
+    let col_idx = col_indices.get(idx) ! -1
+    if col_idx >= 0 {
+        let cell = values.get(col_idx.to(uint)) ! Value.null()
+        if !cell.is_null() : found = true
+    }
+    idx++
+    #end
+    #end
+    #end
+    return (found, idx)
+    #end
+}
+
+fn row_to_prefixed[T](row: Map[Value], prefix: String, bool_columns: ?Array[String]) T !Error {
+    #if T.$is_nullable
+    return row_to_prefixed[T.$nonnull](row, prefix, bool_columns) !>
+    #elif !T.$is_structural
     #error "row_to requires a class or struct type"
     #else
-    let result = T.$nonnull {
+    let result = T {
         #loop properties T as prop
         prop: {
             #if prop.$tag("sql") == "-"
@@ -156,20 +483,31 @@ fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !Error {
             #else
             #error "Skipped SQL property has no default value"
             #end
+            #elif (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+            let sub_prefix = prefix.length > 0 ? (prefix + prop.$tag("sql_prefix", "")) : prop.$tag("sql_prefix", "")
+            #if prop.$type.$is_nullable
+            if !inline_has_any_column[prop](row, sub_prefix) : <- null
+            <- row_to_prefixed[prop](row, sub_prefix, bool_columns) !>
+            #else
+            <- row_to_prefixed[prop](row, sub_prefix, bool_columns) !>
+            #end
             #elif prop.$type.$is_nullable
-            let col_name = prop.$tag("sql", prop.name)
+            let col_name = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
             let cell = row.get(col_name) ! <- prop.$default_value
             if cell.is_null() : <- null
-            <- sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            let is_bool_col = isset(bool_columns) && bool_columns.contains(col_name)
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, row, null) !>
             #elif prop.$has_explicit_default_value || (prop.$has_tag("omitempty") && prop.$has_default_value)
-            let col_name = prop.$tag("sql", prop.name)
+            let col_name = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
             let cell = row.get(col_name) ! <- prop.$default_value
             if cell.is_null() : <- prop.$default_value
-            <- sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            let is_bool_col = isset(bool_columns) && bool_columns.contains(col_name)
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, row, null) !>
             #else
-            let col_name = prop.$tag("sql", prop.name)
-            let cell = row.get(col_name) ! throw scan_error(row, prop.name, col_name, "missing required column")
-            <- sql_value_to[prop](cell, prop.name, col_name, bool_columns, row) !>
+            let col_name = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
+            let cell = row.get(col_name) ! throw scan_error(row, null, prop.name, col_name, "missing required column")
+            let is_bool_col = isset(bool_columns) && bool_columns.contains(col_name)
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, row, null) !>
             #end
         }
         #end
@@ -178,7 +516,140 @@ fn row_to_inner[T](row: Map[Value], bool_columns: ?Array[String]) T !Error {
     #end
 }
 
-fn sql_value_to[FT](cell: Value, field_name: String, col_name: String, bool_columns: ?Array[String], row: Map[Value]) FT !Error {
+fn row_to_fast[T](row: Map[Value], prefix: String, bool_flags: Array[bool], cursor: local mut &uint) T !Error {
+    #if T.$is_nullable
+    return row_to_fast[T.$nonnull](row, prefix, bool_flags, cursor) !>
+    #elif !T.$is_structural
+    #error "row_to requires a class or struct type"
+    #else
+    let result = T {
+        #loop properties T as prop
+        prop: {
+            #if prop.$tag("sql") == "-"
+            #if prop.$has_default_value
+            <- prop.$default_value
+            #else
+            #error "Skipped SQL property has no default value"
+            #end
+            #elif (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+            let sub_prefix = prefix.length > 0 ? (prefix + prop.$tag("sql_prefix", "")) : prop.$tag("sql_prefix", "")
+            #if prop.$type.$is_nullable
+            if !inline_has_any_column[prop](row, sub_prefix) {
+                cursor[0] += count_leaf_fields[prop]()
+                <- null
+            }
+            <- row_to_fast[prop](row, sub_prefix, bool_flags, cursor) !>
+            #else
+            <- row_to_fast[prop](row, sub_prefix, bool_flags, cursor) !>
+            #end
+            #else
+            let col_name = prefix.length > 0 ? (prefix + prop.$tag("sql", prop.name)) : prop.$tag("sql", prop.name)
+            let is_bool_col = bool_flags.get(cursor[0]) ! false
+            cursor[0]++
+            #if prop.$type.$is_nullable
+            let cell = row.get(col_name) ! <- prop.$default_value
+            if cell.is_null() : <- null
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, row, null) !>
+            #elif prop.$has_explicit_default_value || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            let cell = row.get(col_name) ! <- prop.$default_value
+            if cell.is_null() : <- prop.$default_value
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, row, null) !>
+            #else
+            let cell = row.get(col_name) ! throw scan_error(row, null, prop.name, col_name, "missing required column")
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, row, null) !>
+            #end
+            #end
+        }
+        #end
+    }
+    return result
+    #end
+}
+
+fn scan_indexed[T](values: Array[Value], col_indices: Array[int], cursor: local mut &uint, cols: Array[String], field_cols: Array[String], bool_flags: Array[bool]) T !Error {
+    #if T.$is_nullable
+    return scan_indexed[T.$nonnull](values, col_indices, cursor, cols, field_cols, bool_flags) !>
+    #elif !T.$is_structural
+    #error "RowScanner requires a class or struct type"
+    #else
+    let result = T {
+        #loop properties T as prop
+        prop: {
+            #if prop.$tag("sql") == "-"
+            #if prop.$has_default_value
+            <- prop.$default_value
+            #else
+            #error "Skipped SQL property has no default value"
+            #end
+            #elif (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+            #if prop.$type.$is_nullable
+            let has_any, next_idx = inline_indexed_has_any[prop](values, col_indices, cursor[0])
+            if !has_any {
+                cursor[0] = next_idx
+                <- null
+            }
+            <- scan_indexed[prop](values, col_indices, cursor, cols, field_cols, bool_flags) !>
+            #else
+            <- scan_indexed[prop](values, col_indices, cursor, cols, field_cols, bool_flags) !>
+            #end
+            #else
+            let field_idx = cursor[0]
+            cursor[0]++
+            let col_idx = col_indices.get(field_idx) ! -1
+            let is_bool_col = bool_flags.get(field_idx) ! false
+            let col_name = field_cols.get(field_idx) ! prop.$tag("sql", prop.name)
+            #if prop.$type.$is_nullable
+            if col_idx < 0 : <- prop.$default_value
+            let cell = values.get(col_idx.to(uint)) ! <- prop.$default_value
+            if cell.is_null() : <- null
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, null, cols) !>
+            #elif prop.$has_explicit_default_value || (prop.$has_tag("omitempty") && prop.$has_default_value)
+            if col_idx < 0 : <- prop.$default_value
+            let cell = values.get(col_idx.to(uint)) ! <- prop.$default_value
+            if cell.is_null() : <- prop.$default_value
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, null, cols) !>
+            #else
+            if col_idx < 0 : throw scan_error(null, cols, prop.name, col_name, "missing required column")
+            let cell = values.get(col_idx.to(uint)) ! throw scan_error(null, cols, prop.name, col_name, "missing required column")
+            <- sql_value_to[prop](cell, prop.name, col_name, is_bool_col, null, cols) !>
+            #end
+            #end
+        }
+        #end
+    }
+    return result
+    #end
+}
+
+fn count_leaf_fields[T]() uint {
+    #if T.$is_nullable
+    return count_leaf_fields[T.$nonnull]()
+    #else
+    let n: uint = 0
+    #loop properties T as prop
+    #if prop.$tag("sql") != "-"
+    #if (prop.$has_tag("inline") || prop.$tag("sql") == "inline") && prop.$type.$nonnull.$is_structural
+    n += count_leaf_fields[prop]()
+    #else
+    n++
+    #end
+    #end
+    #end
+    return n
+    #end
+}
+
+fn same_strings(a: Array[String], b: Array[String]) bool {
+    if a.length != b.length : return false
+    let i: uint = 0
+    while i < a.length {
+        if (a.get(i) ! "") != (b.get(i) ! "") : return false
+        i++
+    }
+    return true
+}
+
+fn sql_value_to[FT](cell: Value, field_name: String, col_name: String, is_bool_col: bool, row: ?Map[Value], cols: ?Array[String]) FT !Error {
     #if FT.$is_nullable
     if cell.is_null() : return null
     #end
@@ -191,43 +662,43 @@ fn sql_value_to[FT](cell: Value, field_name: String, col_name: String, bool_colu
     }
     return value_to_json(cell)
     #else
-    if cell.is_null() : throw scan_error(row, field_name, col_name, "unexpected NULL for non-nullable field")
+    if cell.is_null() : throw scan_error(row, cols, field_name, col_name, "unexpected NULL for non-nullable field")
 
     #if FT.$nonnull.$is_bool
     if cell.type == TYPE.bool : return cell.bool_value
     if cell.type == TYPE.int && (cell.int_value == 0 || cell.int_value == 1) : return cell.int_value != 0
-    if isset(bool_columns) && bool_columns.contains(col_name) : return cell.to_bool()
-    throw scan_error(row, field_name, col_name, "expected bool (or 0/1 int), got " + value_type_name(cell.type))
+    if is_bool_col : return cell.to_bool()
+    throw scan_error(row, cols, field_name, col_name, "expected bool (or 0/1 int), got " + value_type_name(cell.type))
     #elif FT.$nonnull.$is_type_of(String)
     if cell.type != TYPE.text && cell.type != TYPE.blob {
-        throw scan_error(row, field_name, col_name, "expected text/blob, got " + value_type_name(cell.type))
+        throw scan_error(row, cols, field_name, col_name, "expected text/blob, got " + value_type_name(cell.type))
     }
     return cell.text
     #elif FT.$nonnull.$is_enum && FT.$nonnull.$is_integer
     let number = sql_cell_to_int(cell) ! {
-        throw scan_error(row, field_name, col_name, "expected integer for enum, got " + value_type_name(cell.type))
+        throw scan_error(row, cols, field_name, col_name, "expected integer for enum, got " + value_type_name(cell.type))
     }
     each FT.$nonnull.items() as item {
         if item.to(int) == number : return item
     }
-    throw scan_error(row, field_name, col_name, "integer value %{number} is not a valid enum variant")
+    throw scan_error(row, cols, field_name, col_name, "integer value %{number} is not a valid enum variant")
     #elif FT.$nonnull.$is_integer
     let number = sql_cell_to_int(cell) ! {
-        throw scan_error(row, field_name, col_name, "expected integer, got " + value_type_name(cell.type))
+        throw scan_error(row, cols, field_name, col_name, "expected integer, got " + value_type_name(cell.type))
     }
     #if FT.$nonnull.$is_signed
     if number < FT.$nonnull.$min.to(int) || number > FT.$nonnull.$max.to(int) {
-        throw scan_error(row, field_name, col_name, "integer value %{number} is out of range")
+        throw scan_error(row, cols, field_name, col_name, "integer value %{number} is out of range")
     }
     return number.to(FT.$nonnull)
     #else
     if number < 0 {
-        throw scan_error(row, field_name, col_name, "negative integer %{number} for unsigned field")
+        throw scan_error(row, cols, field_name, col_name, "negative integer %{number} for unsigned field")
     }
     let u = number.to(uint)
     #if size_of(FT.$nonnull) < size_of(uint)
     if u > FT.$nonnull.$max.to(uint) {
-        throw scan_error(row, field_name, col_name, "integer value %{u} is out of range")
+        throw scan_error(row, cols, field_name, col_name, "integer value %{u} is out of range")
     }
     #end
     return u.to(FT.$nonnull)
@@ -237,44 +708,44 @@ fn sql_value_to[FT](cell: Value, field_name: String, col_name: String, bool_colu
         let f = cell.float_value
         let converted = f.to(FT.$nonnull)
         if size_of(FT.$nonnull) == 4 && f.is_finite() && !converted.is_finite() {
-            throw scan_error(row, field_name, col_name, "float value overflows f32")
+            throw scan_error(row, cols, field_name, col_name, "float value overflows f32")
         }
         return converted
     }
     if cell.type == TYPE.int : return cell.int_value.to(FT.$nonnull)
-    throw scan_error(row, field_name, col_name, "expected number, got " + value_type_name(cell.type))
+    throw scan_error(row, cols, field_name, col_name, "expected number, got " + value_type_name(cell.type))
     #elif FT.$nonnull.$has_method(from_sql_value)
     return FT.$nonnull.from_sql_value(cell) ! {
-        throw scan_error(row, field_name, col_name, "from_sql_value conversion failed")
+        throw scan_error(row, cols, field_name, col_name, "from_sql_value conversion failed")
     }
     #elif FT.$nonnull.$has_method(from_json_value) || FT.$nonnull.$has_method(from_json_value_auto)
     let direct = value_to_json(cell).to_type[FT.$nonnull]() ! {
         if cell.type == TYPE.text || cell.type == TYPE.blob {
             let decoded = json.decode(cell.text) ! {
-                throw scan_error(row, field_name, col_name, "invalid JSON or incompatible value")
+                throw scan_error(row, cols, field_name, col_name, "invalid JSON or incompatible value")
             }
             if !decoded.is_string {
                 return decoded.to_type[FT.$nonnull]() ! {
-                    throw scan_error(row, field_name, col_name, "JSON value does not match target type")
+                    throw scan_error(row, cols, field_name, col_name, "JSON value does not match target type")
                 }
             }
         }
-        throw scan_error(row, field_name, col_name, "value does not match target type")
+        throw scan_error(row, cols, field_name, col_name, "value does not match target type")
     }
     return direct
     #elif FT.$nonnull.$is_structural
     if cell.type == TYPE.text || cell.type == TYPE.blob {
         let decoded = json.decode(cell.text) ! {
-            throw scan_error(row, field_name, col_name, "invalid JSON for nested object")
+            throw scan_error(row, cols, field_name, col_name, "invalid JSON for nested object")
         }
         return decoded.to_type[FT.$nonnull]() ! {
-            throw scan_error(row, field_name, col_name, "JSON object does not match nested field type")
+            throw scan_error(row, cols, field_name, col_name, "JSON object does not match nested field type")
         }
     }
-    throw scan_error(row, field_name, col_name, "expected JSON text for nested object, got " + value_type_name(cell.type))
+    throw scan_error(row, cols, field_name, col_name, "expected JSON text for nested object, got " + value_type_name(cell.type))
     #else
     return value_to_json(cell).to_type[FT.$nonnull]() ! {
-        throw scan_error(row, field_name, col_name, "value does not match target type")
+        throw scan_error(row, cols, field_name, col_name, "value does not match target type")
     }
     #end
     #end
@@ -302,8 +773,9 @@ fn value_type_name(t: TYPE) String {
     return "list"
 }
 
-fn scan_error(row: Map[Value], field_name: String, col_name: String, reason: String) Error {
-    return .error("This row does not fit the type it was read into: field '" + field_name + "' (column '" + col_name + "'): " + reason + "; its columns were: " + column_names(row), "", "")
+fn scan_error(row: ?Map[Value], cols: ?Array[String], field_name: String, col_name: String, reason: String) Error {
+    let available = isset(row) ? column_names(row) : (isset(cols) ? cols.join(", ") : "")
+    return .error("This row does not fit the type it was read into: field '" + field_name + "' (column '" + col_name + "'): " + reason + "; its columns were: " + available, "", "")
 }
 
 fn field_to_sql_value(ndata: $T) Value {

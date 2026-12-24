@@ -1,3 +1,39 @@
+use valk.time
+
+/// Transaction isolation level.
++ enum IsolationLevel {
+    default
+    read_uncommitted
+    read_committed
+    repeatable_read
+    serializable
+}
+
+/// Options for opening or running a transaction via `Db.with_tx`, `Db.begin_transaction_with`,
+/// or `Pool.with_tx`.
++ struct TxOptions {
+    /// Isolation level (default leaves the database's configured level unchanged).
+    + isolation: IsolationLevel (IsolationLevel.default)
+    /// Opens a read-only transaction (Postgres/MySQL emit `SET TRANSACTION READ ONLY`; SQLite
+    /// opens a deferred transaction).
+    + read_only: bool (false)
+    /// SQLite `BEGIN IMMEDIATE` (ignored when `read_only` is true).
+    + immediate: bool (false)
+    /// How many times `with_tx` retries on serialization failure, deadlock, or busy lock errors.
+    /// 0 disables retries.
+    + max_retries: uint (0)
+    /// Initial retry backoff in milliseconds (doubles on each retry, capped at 1000ms).
+    + retry_delay_ms: uint (10)
+}
+
+/// Returns true when `err` represents a transient serialization failure, deadlock, or lock timeout
+/// that is safe to retry by re-running the enclosing transaction.
++ fn is_retryable_error(err: Error) bool {
+    if err is .busy : return true
+    let code = err.driver_code
+    return code == "40001" || code == "40P01" || code == "55P03" || code == "1213" || code == "1205"
+}
+
 /// A transaction that is not held by a closure.
 ///
 /// `close` rolls back unless the work was committed, so a `defer` right after the `begin` makes
@@ -15,13 +51,15 @@
 /// tx.commit() !>
 /// ```
 ///
-/// `Db.transaction` does the same with a closure, for work that fits in one.
+/// `Db.transaction` and `Db.with_tx` do the same with a closure, for work that fits in one.
 + class Tx {
     /// The database this transaction runs on. Statements may go through it as well.
     + db: Db
     /// Whether the transaction is still open: neither committed nor rolled back.
     ~ open: bool (true)
     - savepoint_seq: uint (0)
+    // Non-empty when this `Tx` represents a nested savepoint inside an outer transaction
+    - savepoint_name: String ("")
 
     /// Which database is on the other end.
     + get dialect: Dialect {
@@ -57,8 +95,13 @@
         this.ensure_open() !>
         return this.db.value(statement, values) !>
     }
+    /// Runs a statement and scans the first column of the first row directly into scalar `T`.
+    + fn scalar[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) T !Error {
+        this.ensure_open() !>
+        return this.db.scalar[T](statement, values, bool_columns) !>
+    }
     /// Streams rows one at a time, reusing one row map, stopping early when `handler` returns false.
-    + fn each_row(statement: String, values: ?Map[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row(statement: String, values: ?Map[Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
         this.ensure_open() !>
         return this.db.each_row(statement, values, handler) !>
     }
@@ -73,7 +116,7 @@
         return this.db.one_to[T](statement, values, bool_columns) !>
     }
     /// Streams rows one at a time directly into `T`.
-    + fn each_to[T](statement: String, values: ?Map[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_to[T](statement: String, values: ?Map[Value], handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         this.ensure_open() !>
         return this.db.each_to[T](statement, values, handler, bool_columns) !>
     }
@@ -103,8 +146,13 @@
         this.ensure_open() !>
         return this.db.value_raw(statement, args) !>
     }
+    /// High-performance fast path: scans the first column of a positional statement into scalar `T`.
+    + fn scalar_raw[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) T !Error {
+        this.ensure_open() !>
+        return this.db.scalar_raw[T](statement, args, bool_columns) !>
+    }
     /// High-performance fast path: streams rows of a positional statement one at a time.
-    + fn each_row_raw(statement: String, args: ?Array[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row_raw(statement: String, args: ?Array[Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
         this.ensure_open() !>
         return this.db.each_row_raw(statement, args, handler) !>
     }
@@ -119,7 +167,7 @@
         return this.db.one_raw_to[T](statement, args, bool_columns) !>
     }
     /// High-performance fast path: streams rows of a positional statement into `T`.
-    + fn each_raw_to[T](statement: String, args: ?Array[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_raw_to[T](statement: String, args: ?Array[Value], handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         this.ensure_open() !>
         return this.db.each_raw_to[T](statement, args, handler, bool_columns) !>
     }
@@ -128,6 +176,11 @@
     + fn prepare(statement: String) Statement !Error {
         this.ensure_open() !>
         return this.db.prepare(statement) !>
+    }
+    /// Like `prepare`, caching the resulting `Statement` on the connection; see `Db.prepare_cached`.
+    + fn prepare_cached(statement: String) Statement !Error {
+        this.ensure_open() !>
+        return this.db.prepare_cached(statement) !>
     }
     /// The id the last insert wrote, where the database has one.
     + fn last_insert_id() int {
@@ -153,7 +206,7 @@
         this.db.driver.exec("ROLLBACK TO SAVEPOINT " + name, no_values) !>
     }
     /// Runs `work` inside a nested savepoint: releases it on return, or rolls back to it on error.
-    + fn transaction(work: fn(Tx)(!Error)) !Error {
+    + fn transaction(work: local fn(Tx)(!Error)) !Error {
         this.ensure_open() !>
         this.savepoint_seq++
         let sp = "sp_" + this.savepoint_seq
@@ -186,10 +239,20 @@
         return Query.delete_from(table).on_tx(this)
     }
 
-    /// Commits the work. The transaction is closed afterwards.
+    /// Commits the work (or releases the savepoint for a nested transaction). The transaction is
+    /// closed afterwards.
     + fn commit() !Error {
         if !this.open : throw .error("This transaction was already finished", "", "")
         this.open = false
+        if this.db.tx_depth > 0 : this.db.tx_depth--
+        let sp = this.savepoint_name
+        if sp.length > 0 {
+            this.db.driver.exec("RELEASE SAVEPOINT " + sp, no_values) ! {
+                this.db.driver.exec("ROLLBACK TO SAVEPOINT " + sp, no_values) _
+                throw E
+            }
+            return
+        }
         // A commit that fails, such as on a busy SQLite database, can leave the transaction open
         this.db.commit() ! {
             this.db.rollback() _
@@ -197,10 +260,18 @@
         }
     }
 
-    /// Rolls the work back. The transaction is closed afterwards.
+    /// Rolls the work back (or rolls back to the savepoint for a nested transaction). The
+    /// transaction is closed afterwards.
     + fn rollback() !Error {
         if !this.open : return
         this.open = false
+        if this.db.tx_depth > 0 : this.db.tx_depth--
+        let sp = this.savepoint_name
+        if sp.length > 0 {
+            this.db.driver.exec("ROLLBACK TO SAVEPOINT " + sp, no_values) !>
+            this.db.driver.exec("RELEASE SAVEPOINT " + sp, no_values) _
+            return
+        }
         this.db.rollback() !>
     }
 
@@ -208,6 +279,13 @@
     + fn close() {
         if !this.open : return
         this.open = false
+        if this.db.tx_depth > 0 : this.db.tx_depth--
+        let sp = this.savepoint_name
+        if sp.length > 0 {
+            this.db.driver.exec("ROLLBACK TO SAVEPOINT " + sp, no_values) _
+            this.db.driver.exec("RELEASE SAVEPOINT " + sp, no_values) _
+            return
+        }
         this.db.rollback() _
     }
 }
@@ -219,8 +297,139 @@ extend Db {
     /// of the function that is not a `commit`.
     + fn begin_transaction(immediate: bool (false)) Tx !Error {
         this.begin(immediate) !>
+        this.tx_depth++
         return Tx { db: this }
     }
+
+    /// Opens a transaction with `options` (isolation level, read-only, immediate). When called
+    /// while another transaction is already open on this `Db`, automatically creates a savepoint.
+    + fn begin_transaction_with(options: TxOptions) Tx !Error {
+        if this.tx_depth > 0 {
+            this.savepoint_seq++
+            let sp = "sp_" + this.savepoint_seq
+            this.driver.exec("SAVEPOINT " + sp, no_values) !>
+            this.tx_depth++
+            return Tx { db: this, savepoint_name: sp }
+        }
+        let dialect = this.dialect
+        let set_sql = set_transaction_sql(options, dialect)
+        if dialect == Dialect.mysql && set_sql.length > 0 {
+            this.driver.exec(set_sql, no_values) !>
+        }
+        let immediate = options.immediate && !options.read_only
+        this.begin(immediate) !>
+        if dialect == Dialect.postgres && set_sql.length > 0 {
+            this.driver.exec(set_sql, no_values) ! {
+                this.rollback() _
+                throw E
+            }
+        }
+        this.tx_depth++
+        return Tx { db: this }
+    }
+
+    /// Runs `work` inside a transaction with optional `TxOptions` (isolation level, read-only,
+    /// retries on deadlock/serialization failure). Nested calls on the same `Db` automatically
+    /// use savepoints.
+    + fn with_tx(work: local fn(Tx)(!Error), options: ?TxOptions (null)) !Error {
+        let opts = options ?? TxOptions {}
+        let max_attempts: uint = this.tx_depth == 0 ? (opts.max_retries + 1) : 1
+        let attempt: uint = 0
+        while true {
+            attempt++
+            let tx = this.begin_transaction_with(opts) ! {
+                if attempt < max_attempts && is_retryable_error(E) {
+                    sleep_tx_retry(opts.retry_delay_ms, attempt)
+                    continue
+                }
+                throw E
+            }
+            let failed = false
+            let caught: Error = .error("", "", "")
+            work(tx) ! {
+                failed = true
+                caught = E
+            }
+            if !failed {
+                tx.commit() ! {
+                    failed = true
+                    caught = E
+                }
+            } else {
+                tx.close()
+            }
+            if !failed : return
+            if attempt < max_attempts && is_retryable_error(caught) {
+                sleep_tx_retry(opts.retry_delay_ms, attempt)
+                continue
+            }
+            throw caught
+        }
+    }
+
+    /// Like `with_tx`, returning the value produced by `work`.
+    + fn with_tx_result[T](work: local fn(Tx)(T !Error), options: ?TxOptions (null)) T !Error {
+        let opts = options ?? TxOptions {}
+        let max_attempts: uint = this.tx_depth == 0 ? (opts.max_retries + 1) : 1
+        let attempt: uint = 0
+        while true {
+            attempt++
+            let tx = this.begin_transaction_with(opts) ! {
+                if attempt < max_attempts && is_retryable_error(E) {
+                    sleep_tx_retry(opts.retry_delay_ms, attempt)
+                    continue
+                }
+                throw E
+            }
+            let failed = false
+            let caught: Error = .error("", "", "")
+            let out = work(tx) ! {
+                tx.close()
+                if attempt < max_attempts && is_retryable_error(E) {
+                    sleep_tx_retry(opts.retry_delay_ms, attempt)
+                    continue
+                }
+                throw E
+            }
+            tx.commit() ! {
+                failed = true
+                caught = E
+            }
+            if !failed : return out
+            if attempt < max_attempts && is_retryable_error(caught) {
+                sleep_tx_retry(opts.retry_delay_ms, attempt)
+                continue
+            }
+            throw caught
+        }
+    }
+}
+
+fn set_transaction_sql(options: TxOptions, dialect: Dialect) String {
+    if dialect == Dialect.sqlite : return ""
+    let iso = isolation_sql(options.isolation)
+    if iso.length == 0 && !options.read_only : return ""
+    // Postgres and MySQL both accept comma-separated transaction modes
+    if iso.length > 0 && options.read_only : return "SET TRANSACTION ISOLATION LEVEL " + iso + ", READ ONLY"
+    if iso.length > 0 : return "SET TRANSACTION ISOLATION LEVEL " + iso
+    return "SET TRANSACTION READ ONLY"
+}
+
+fn isolation_sql(level: IsolationLevel) String {
+    if level == IsolationLevel.read_uncommitted : return "READ UNCOMMITTED"
+    if level == IsolationLevel.read_committed : return "READ COMMITTED"
+    if level == IsolationLevel.repeatable_read : return "REPEATABLE READ"
+    if level == IsolationLevel.serializable : return "SERIALIZABLE"
+    return ""
+}
+
+fn sleep_tx_retry(base_ms: uint, attempt: uint) {
+    if base_ms == 0 : return
+    let shift: uint = attempt > 1 ? (attempt - 1) : 0
+    if shift > 6 : shift = 6
+    let delay = base_ms << shift
+    if delay > 1000 : delay = 1000
+    time.sleep_ms(delay)
 }
 
 fn check_savepoint_name(name: String) !Error {

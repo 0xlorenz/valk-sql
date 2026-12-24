@@ -467,3 +467,155 @@ test "Direct numeric scanning, custom to_sql_value/from_sql_value, nullable defa
     assert(jdoc["flag"].is_bool && jdoc["flag"].bool)
     assert(jdoc["empty"].is_null)
 }
+
+struct EmbeddedTimestamps {
+    created_at: String
+    updated_at: String ("")
+}
+
+struct EmbeddedAddress {
+    city: String
+    zip: String
+}
+
+class UserWithEmbedded {
+    id: uint
+    name: String
+    timestamps: EmbeddedTimestamps $tag(inline)
+    shipping: ?EmbeddedAddress $tag(sql: "inline", sql_prefix: "ship_")
+    active: bool (false) $tag(sql: "is_active")
+}
+
+test "Embedded inline structs, public scan_* functions, scan_scalar/scan_scalars, and RowScanner with ColumnarRows" {
+    // 1. Embedded/inline structs (with and without sql_prefix, plus nullable inline struct)
+    let r_full = row(.{
+        "id" => sql.Value.of_int(1)
+        "name" => sql.Value.of("Ada")
+        "created_at" => sql.Value.of("2026-01-01")
+        "updated_at" => sql.Value.of("2026-01-02")
+        "ship_city" => sql.Value.of("London")
+        "ship_zip" => sql.Value.of("SW1A")
+        "is_active" => sql.Value.of("yes")
+    })
+    let u1 = sql.row_to[UserWithEmbedded](r_full, .{ "is_active" }) ! { println(E.message) assert(false) return }
+    assert(u1.id == 1 && u1.name == "Ada")
+    assert(u1.timestamps.created_at == "2026-01-01" && u1.timestamps.updated_at == "2026-01-02")
+    let ship1 = u1.shipping
+    assert(isset(ship1))
+    if isset(ship1) : assert(ship1.city == "London" && ship1.zip == "SW1A")
+    assert(u1.active)
+
+    // Nullable inline struct becomes null when all its columns are NULL/absent
+    let r_noship = row(.{
+        "id" => sql.Value.of_int(2)
+        "name" => sql.Value.of("Bob")
+        "created_at" => sql.Value.of("2026-02-01")
+        "ship_city" => sql.Value.null()
+        "ship_zip" => sql.Value.null()
+        "is_active" => sql.Value.of_int(0)
+    })
+    let u2 = sql.row_to[UserWithEmbedded](r_noship) ! { println(E.message) assert(false) return }
+    assert(u2.id == 2 && !isset(u2.shipping) && !u2.active)
+
+    // values_of and params_of flatten inline structs with prefix
+    let vmap = sql.values_of(u1)
+    assert((vmap.get("created_at") ! sql.Value.null()).to_string() == "2026-01-01")
+    assert((vmap.get("ship_city") ! sql.Value.null()).to_string() == "London")
+    assert((vmap.get("ship_zip") ! sql.Value.null()).to_string() == "SW1A")
+
+    // 2. Public scan_all, scan_one, scan_optional, scan_scalar, scan_scalars, each_row
+    let rows1 = FakeRows { rows: .{ r_full, r_noship } }
+    let all_u = sql.scan_all[UserWithEmbedded](rows1, .{ "is_active" }) ! { println(E.message) assert(false) return }
+    assert(all_u.length == 2 && rows1.closed)
+
+    let rows2 = FakeRows { rows: .{ r_full } }
+    let one_u = sql.scan_one[UserWithEmbedded](rows2, .{ "is_active" }) ! { println(E.message) assert(false) return }
+    assert(one_u.name == "Ada" && rows2.closed)
+
+    let empty_rows = FakeRows { rows: .{} }
+    let one_err = false
+    sql.scan_one[UserWithEmbedded](empty_rows) ! { one_err = E is .error }
+    assert(one_err && empty_rows.closed)
+
+    let opt_empty = FakeRows { rows: .{} }
+    let opt_u = sql.scan_optional[UserWithEmbedded](opt_empty) ! { assert(false) return }
+    assert(!isset(opt_u) && opt_empty.closed)
+
+    let stream_rows = FakeRows { rows: .{ r_full, r_noship } }
+    let seen_names: Array[String] = .{}
+    let streamed = sql.each_row[UserWithEmbedded](stream_rows, fn(u: UserWithEmbedded) bool !sql.Error {
+        seen_names.append(u.name)
+        return false // stop early after first
+    }, .{ "is_active" }) ! { println(E.message) assert(false) return }
+    assert(streamed == 1 && seen_names.length == 1 && stream_rows.closed)
+
+    // scan_scalar & scan_scalars
+    let sc_rows = FakeRows { rows: .{ row(.{ "n" => sql.Value.of_int(77) }) } }
+    assert((sql.scan_scalar[int](sc_rows) ! { assert(false) return }) == 77)
+    let sc_list = FakeRows { rows: .{
+        row(.{ "name" => sql.Value.of("a") })
+        row(.{ "name" => sql.Value.of("b") })
+    } }
+    let names = sql.scan_scalars[String](sc_list) ! { assert(false) return }
+    assert(names.length == 2 && (names.get(1) ! "") == "b")
+
+    // 3. Reusable RowScanner[T] with ColumnarRows (O(1) cached column-to-field index mapping!)
+    let scanner = sql.RowScanner[UserWithEmbedded].new(.{ "is_active" })
+    let col_rows = FakeColumnarRows {
+        cols: .{ "ship_zip", "is_active", "name", "created_at", "id", "ship_city", "updated_at" }
+        rows: .{
+            .{ sql.Value.of("10001"), sql.Value.of("true"), sql.Value.of("Grace"), sql.Value.of("2026-03-01"), sql.Value.of_int(10), sql.Value.of("NYC"), sql.Value.of("2026-03-02") }
+            .{ sql.Value.null(), sql.Value.of_int(0), sql.Value.of("Alan"), sql.Value.of("2026-03-05"), sql.Value.of_int(11), sql.Value.null(), sql.Value.of("") }
+        }
+    }
+    let scanned = scanner.scan_columnar_all(col_rows) ! { println(E.message) assert(false) return }
+    assert(col_rows.closed && scanned.length == 2)
+    let g = scanned.get(0) ! { assert(false) return }
+    assert(g.id == 10 && g.name == "Grace" && g.active && g.timestamps.created_at == "2026-03-01")
+    let ship_g = g.shipping
+    assert(isset(ship_g))
+    if isset(ship_g) : assert(ship_g.city == "NYC" && ship_g.zip == "10001")
+    let a = scanned.get(1) ! { assert(false) return }
+    assert(a.id == 11 && a.name == "Alan" && !a.active && !isset(a.shipping))
+
+    // Reusing the same RowScanner with a DIFFERENT column order automatically rebinds indices
+    let col_rows2 = FakeColumnarRows {
+        cols: .{ "id", "name", "created_at", "is_active" }
+        rows: .{
+            .{ sql.Value.of_int(20), sql.Value.of("Linus"), sql.Value.of("2026-04-01"), sql.Value.of_int(1) }
+        }
+    }
+    let linus = scanner.scan_columnar_one(col_rows2) ! { println(E.message) assert(false) return }
+    assert(linus.id == 20 && linus.name == "Linus" && linus.active && !isset(linus.shipping))
+
+    // each_columnar_row + bind/scan_values + reset
+    let col_rows3 = FakeColumnarRows {
+        cols: .{ "id", "name", "created_at" }
+        rows: .{
+            .{ sql.Value.of_int(30), sql.Value.of("Ken"), sql.Value.of("2026-05-01") }
+            .{ sql.Value.of_int(31), sql.Value.of("Dennis"), sql.Value.of("2026-05-02") }
+        }
+    }
+    let ids_col: Array[uint] = .{}
+    let col_seen = scanner.each_columnar_row(col_rows3, fn(u: UserWithEmbedded) bool !sql.Error {
+        ids_col.append(u.id)
+        return true
+    }) ! { println(E.message) assert(false) return }
+    assert(col_seen == 2 && ids_col.sum() == 61)
+
+    scanner.reset()
+    scanner.bind(.{ "id", "name", "created_at" })
+    let direct = scanner.scan_values(.{ sql.Value.of_int(40), sql.Value.of("Rob"), sql.Value.of("2026-06-01") }) ! { println(E.message) assert(false) return }
+    assert(direct.id == 40 && direct.name == "Rob")
+
+    // Missing prefixed column in columnar mode reports accurate column name
+    let bad_col = FakeColumnarRows {
+        cols: .{ "id", "name", "created_at", "ship_city" } // ship_city present, ship_zip missing!
+        rows: .{
+            .{ sql.Value.of_int(50), sql.Value.of("Bad"), sql.Value.of("2026-07-01"), sql.Value.of("Paris") }
+        }
+    }
+    let bad_msg = ""
+    scanner.scan_columnar_one(bad_col) ! { bad_msg = E.message }
+    assert(bad_msg.contains("ship_zip") && bad_msg.contains("missing"))
+}

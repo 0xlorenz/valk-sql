@@ -198,3 +198,105 @@ fn close_soon(pool: sql.Pool) {
     time.sleep_ms(20)
     pool.close()
 }
+
+test "Pool stats, warm, evict_expired, with_conn, with_result, with_tx, and Deque waiters" {
+    let drivers: Array[FakeDriver] = .{}
+    let pool = sql.Pool.new(fn() sql.Db !sql.Error {
+        let d = fake()
+        d.dialect_kind = sql.Dialect.postgres
+        drivers.append(d)
+        return fake_db(d)
+    }, 3, 2)
+
+    // warm() opens up to min(count, max_idle, max_connections)
+    pool.warm(5) ! { println(E.message) assert(false) return }
+    assert(pool.size == 2 && pool.idle_count == 2 && pool.in_use == 0)
+
+    let st0 = pool.stats()
+    assert(st0.max_connections == 3 && st0.open == 2 && st0.idle == 2 && st0.in_use == 0)
+
+    // with_conn & with_result
+    pool.with_conn(fn(db: sql.Db) !sql.Error {
+        db.exec("SELECT 1") !>
+    }) ! { assert(false) return }
+
+    let val = pool.with_result[int](fn(db: sql.Db) int !sql.Error {
+        db.exec("SELECT 2") !>
+        return 99
+    }) ! { assert(false) return }
+    assert(val == 99)
+
+    // with_tx & with_tx_result (commits and returns connection; discards on .closed)
+    let tx_val = pool.with_tx_result[String](fn(tx: sql.Tx) String !sql.Error {
+        tx.exec("INSERT INTO t VALUES (1)") !>
+        return "ok"
+    }, sql.TxOptions { isolation: sql.IsolationLevel.serializable }) ! { println(E.message) assert(false) return }
+    assert(tx_val == "ok")
+
+    let before_discard = pool.stats().discarded
+    let tx_closed = false
+    pool.with_tx(fn(tx: sql.Tx) !sql.Error {
+        throw .closed("dropped mid-tx", "", "")
+    }) ! { tx_closed = E is .closed }
+    assert(tx_closed && pool.stats().discarded == before_discard + 1)
+
+    // max_idle_closed counter when returning > max_idle connections
+    let a = pool.get() ! { assert(false) return }
+    let b = pool.get() ! { assert(false) return }
+    let c = pool.get() ! { assert(false) return }
+    pool.put(a)
+    pool.put(b)
+    pool.put(c)
+    assert(pool.stats().max_idle_closed == 1)
+
+    // ping_failed_closed counter
+    pool.check_on_get = true
+    let top_idx = drivers.length - 1
+    each drivers as d : d.ping_ok = false
+    let fresh = pool.get() ! { assert(false) return }
+    assert(pool.stats().ping_failed_closed >= 1)
+    assert(drivers.length > top_idx + 1)
+    pool.check_on_get = false
+    pool.put(fresh)
+
+    // evict_expired() proactively closes idle-expired connections
+    pool.max_idle_ms = 10
+    time.sleep_ms(25)
+    let evicted = pool.evict_expired()
+    assert(evicted == 1 && pool.idle_count == 0 && pool.stats().max_idle_time_closed == 1)
+    pool.max_idle_ms = 0
+
+    // Timeout increments wait_count and timeouts in PoolStats
+    let pool_tiny = sql.Pool.new(fn() sql.Db !sql.Error {
+        return fake_db(fake())
+    }, 1, 1)
+    pool_tiny.wait_timeout_ms = 30
+    let held = pool_tiny.get() ! { assert(false) return }
+    let timed_out = false
+    pool_tiny.get() ! { timed_out = E is .timeout }
+    assert(timed_out)
+    let st_tiny = pool_tiny.stats()
+    assert(st_tiny.wait_count == 1 && st_tiny.timeouts == 1 && st_tiny.waiters == 0)
+
+    // Two concurrent waiters woken in FIFO order via Deque
+    pool_tiny.wait_timeout_ms = 2000
+    let order: Array[int] = .{}
+    let w1 = co wait_and_record(pool_tiny, 1, order)
+    time.sleep_ms(10)
+    let w2 = co wait_and_record(pool_tiny, 2, order)
+    time.sleep_ms(20)
+    pool_tiny.put(held)
+    await w1
+    await w2
+    assert(order.length == 2 && (order.get(0) ! 0) == 1 && (order.get(1) ! 0) == 2)
+
+    pool_tiny.close()
+    pool.close()
+}
+
+fn wait_and_record(pool: sql.Pool, id: int, order: Array[int]) {
+    let db = pool.get() ! return
+    order.append(id)
+    time.sleep_ms(10)
+    pool.put(db)
+}

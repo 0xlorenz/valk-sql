@@ -1,3 +1,5 @@
+use valk.io
+
 /// Which database is on the other end, and so how a statement is written.
 + enum Dialect {
     sqlite
@@ -13,21 +15,53 @@
 /// ```valk
 /// db.select().from("users").order_by(sql.quote_identifier(sort_column, db.dialect) + " DESC")
 /// ```
-+ fn quote_identifier(name: String, dialect: Dialect (Dialect.sqlite)) String {
-    let quote: u8 = dialect == Dialect.mysql ? '`' : '"'
++ fn quote_identifier(name: local &[u8], dialect: Dialect (Dialect.sqlite)) String {
     let out = ByteBuffer.new(name.length + 2)
+    quote_identifier_buf(name, out, dialect)
+    return out.into_string()
+}
+
+/// Writes a dialect-quoted identifier directly into `out` and returns the bytes written.
++ fn quote_identifier_into(name: local &[u8], out: io.Writer, dialect: Dialect (Dialect.sqlite)) uint !io.IoError {
+    match out {
+        ByteBuffer as buf => {
+            let before = buf.length
+            quote_identifier_buf(name, buf, dialect)
+            return buf.length - before
+        }
+        default => {
+            let scratch = ByteBuffer.new(name.length + 4)
+            quote_identifier_buf(name, scratch, dialect)
+            io.write_all(out, scratch.view()) !>
+            return scratch.length
+        }
+    }
+}
+
+fn quote_identifier_buf(name: local &[u8], out: ByteBuffer, dialect: Dialect) {
+    let quote: u8 = dialect == Dialect.mysql ? '`' : '"'
     out.write_byte(quote)
-    each name as ch {
+    let i: uint = 0
+    let start: uint = 0
+    let len = name.length
+    while i < len {
+        let ch = name[i]
         if ch == '.' {
+            if i > start : out.write(name.view(start, i - start))
             out.write_byte(quote)
             out.write_byte('.')
-        } else if ch == quote {
             out.write_byte(quote)
+            start = i + 1
+        } else if ch == quote {
+            if i > start : out.write(name.view(start, i - start))
+            out.write_byte(quote)
+            out.write_byte(quote)
+            start = i + 1
         }
-        out.write_byte(ch == '.' ? quote : ch)
+        i++
     }
+    if start < len : out.write(name.view(start, len - start))
     out.write_byte(quote)
-    return out.to_string()
 }
 
 /// What a driver has to provide. The driver packages implement this; a program uses `Db`.
@@ -59,12 +93,25 @@
     + fn close();
 }
 
+/// Optional high-performance interface a `Rows` implementation may also implement.
+///
+/// Use with `RowScanner[T].scan_columnar_all` / `each_columnar_row` to map column names to
+/// indices once per result set and read rows by index without per-row `Map[Value]` hashing.
++ interface ColumnarRows {
+    /// Returns the column names in result order.
+    + fn column_names() Array[String];
+    /// Reads the next row's values in column order into `out` (clearing `out` first).
+    + fn next_values(out: Array[Value]) bool !Error;
+    /// Releases what the query still holds.
+    + fn close();
+}
+
 /// A database, whichever driver is behind it.
 ///
 /// A driver package hands one of these out (`sqlite.database(con)`, `postgres.database(con)`,
 /// `mysql.database(con)`), and everything in this package works with it. Values go into a
-/// statement by name, `:name`, whatever the database is; they are bound, never pasted in. An
-/// array becomes a list, so `IN (:ids)` takes any number of ids.
+/// statement by name, `:name` or `@name`, whatever the database is; they are bound, never pasted
+/// in. An array becomes a list, so `IN (:ids)` takes any number of ids.
 ///
 /// ```valk
 /// let db = sqlite.database(con)
@@ -74,8 +121,15 @@
 + class Db {
     /// The driver behind this database.
     + driver: Driver
+    /// Maximum cached statements per connection (0 disables statement caching).
+    + statement_cache_size: uint (STATEMENT_CACHE)
     // Statements seen before: their text for the driver and the order of their names
     - statements: ?Map[NamedStatement] (null)
+    // Cached `Statement` handles from `prepare_cached`
+    - prepared_cache: ?Map[Statement] (null)
+    // Active transaction nesting depth and savepoint sequence counter
+    tx_depth: uint (0)
+    savepoint_seq: uint (0)
 
     /// Wraps a driver. Drivers call this; a program calls the driver's own function.
     + static fn new(driver: Driver) Db {
@@ -90,10 +144,10 @@
     // The text for the driver and the values in order. A statement seen before skips the scan,
     // unless a value is a list, whose length decides the text.
     - fn resolve(statement: String, values: ?Map[Value]) (String, Array[Value]) !Error {
-        if !statement.contains_byte(':') : return (statement, no_values)
+        if !has_named_marker(statement) : return (statement, no_values)
         let named_values = values ?? no_named_values
         let known = this.statements
-        if isset(known) {
+        if this.statement_cache_size > 0 && isset(known) {
             let seen = known.get(statement) ! null
             if isset(seen) {
                 let names = seen.names
@@ -116,26 +170,36 @@
         let args = Array[Value]{}
         let names = Array[String]{}
         let text, has_list = bind_named_ex(statement, values, args, this.driver.dialect, names) !>
-        if !has_list : this.remember(statement, text, names)
+        if !has_list && this.statement_cache_size > 0 : this.remember(statement, text, names)
         if args.length == 0 : return (text, no_values)
         return (text, args)
     }
 
     // Keeps a statement whose values were all single, with the names in the order they were taken
     - fn remember(statement: String, text: String, names: Array[String]) {
+        let cap = this.statement_cache_size
+        if cap == 0 : return
         let known = this.statements ?? {
             let created = Map[NamedStatement]{}
             this.statements = created
             <- created
         }
         // A program that builds its statements from input would fill it without end
-        if known.length >= STATEMENT_CACHE : known.clear()
+        if known.length >= cap : known.clear()
         known.set(statement, NamedStatement { text: text, names: names })
+    }
+
+    /// Clears all cached named-parameter plans and prepared statements held by this `Db`.
+    + fn clear_statement_cache() {
+        let s = this.statements
+        if isset(s) : s.clear()
+        let p = this.prepared_cache
+        if isset(p) : p.clear()
     }
 
     /// Runs a statement that reads no rows, and returns how many rows it changed.
     ///
-    /// `values` fill the `:name` placeholders; see `named` for the rules.
+    /// `values` fill the `:name` / `@name` placeholders; see `named` for the rules.
     + fn exec(statement: String, values: ?Map[Value] (null)) uint !Error {
         let text, args = this.resolve(statement, values) !>
         return this.driver.exec(text, args) !>
@@ -168,6 +232,12 @@
         return first_value(this.one(statement, values) !>)
     }
 
+    /// Runs a statement and scans the first column of the first row directly into scalar `T`.
+    + fn scalar[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) T !Error {
+        let rows = this.query(statement, values) !>
+        return scan_scalar[T](rows, bool_columns) !>
+    }
+
     /// Runs a statement and streams every row directly into `T`, reusing one row map instead of
     /// allocating a map per row.
     + fn all_to[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) Array[T] !Error {
@@ -178,14 +248,14 @@
     /// Runs a statement and scans its first row into `T`, or null when it answered with none.
     + fn one_to[T](statement: String, values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
         let rows = this.query(statement, values) !>
-        return scan_one[T](rows, bool_columns) !>
+        return scan_optional[T](rows, bool_columns) !>
     }
 
     /// Streams rows one at a time into `T`, passing each to `handler` and stopping early when it
     /// returns false. Returns how many rows were seen.
-    + fn each_to[T](statement: String, values: ?Map[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_to[T](statement: String, values: ?Map[Value], handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         let rows = this.query(statement, values) !>
-        return scan_each[T](rows, bool_columns, handler) !>
+        return each_row[T](rows, handler, bool_columns) !>
     }
 
     /// High-performance fast path: runs a statement with positional driver placeholders (`?` or
@@ -218,9 +288,15 @@
         return first_value(this.one_raw(statement, args) !>)
     }
 
+    /// High-performance fast path: runs a positional statement and scans the first column into `T`.
+    + fn scalar_raw[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) T !Error {
+        let rows = this.query_raw(statement, args) !>
+        return scan_scalar[T](rows, bool_columns) !>
+    }
+
     /// High-performance fast path: streams rows of a positional statement one at a time, reusing
     /// one row map.
-    + fn each_row_raw(statement: String, args: ?Array[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row_raw(statement: String, args: ?Array[Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
         let rows = this.query_raw(statement, args) !>
         return walk_rows(rows, handler) !>
     }
@@ -234,17 +310,17 @@
     /// High-performance fast path: scans the first row of a positional statement directly into `T`.
     + fn one_raw_to[T](statement: String, args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
         let rows = this.query_raw(statement, args) !>
-        return scan_one[T](rows, bool_columns) !>
+        return scan_optional[T](rows, bool_columns) !>
     }
 
     /// High-performance fast path: streams rows of a positional statement into `T` one at a time.
-    + fn each_raw_to[T](statement: String, args: ?Array[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_raw_to[T](statement: String, args: ?Array[Value], handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         let rows = this.query_raw(statement, args) !>
-        return scan_each[T](rows, bool_columns, handler) !>
+        return each_row[T](rows, handler, bool_columns) !>
     }
 
-    /// Reads the `:name` placeholders of a statement once, to run it many times with other
-    /// values. A list cannot be bound to a prepared statement.
+    /// Reads the `:name` / `@name` placeholders of a statement once, to run it many times with
+    /// other values. A list cannot be bound to a prepared statement.
     ///
     /// ```valk
     /// let find = db.prepare("SELECT * FROM users WHERE id = :id") ! panic("%{E.message}")
@@ -252,6 +328,24 @@
     /// ```
     + fn prepare(statement: String) Statement !Error {
         return prepare_statement(this, statement) !>
+    }
+
+    /// Like `prepare`, caching the resulting `Statement` on this connection up to
+    /// `statement_cache_size` entries.
+    + fn prepare_cached(statement: String) Statement !Error {
+        let cap = this.statement_cache_size
+        if cap == 0 : return prepare_statement(this, statement) !>
+        let cache = this.prepared_cache ?? {
+            let created = Map[Statement]{}
+            this.prepared_cache = created
+            <- created
+        }
+        let existing = cache.get(statement) ! null
+        if isset(existing) : return existing
+        let stmt = prepare_statement(this, statement) !>
+        if cache.length >= cap : cache.clear()
+        cache.set(statement, stmt)
+        return stmt
     }
 
     /// The id the last insert wrote. SQLite and MySQL fill this in; Postgres has no such
@@ -285,12 +379,15 @@
     ///     tx.exec("UPDATE accounts SET balance = balance + :amount WHERE id = :id", .{ "amount" => 10, "id" => 2 }) !>
     /// }) ! panic("%{E.message}")
     /// ```
-    + fn transaction(work: fn(Db)(!Error), immediate: bool (false)) !Error {
+    + fn transaction(work: local fn(Db)(!Error), immediate: bool (false)) !Error {
         this.begin(immediate) !>
+        this.tx_depth++
         work(this) ! {
+            if this.tx_depth > 0 : this.tx_depth--
             this.rollback() _
             throw E
         }
+        if this.tx_depth > 0 : this.tx_depth--
         this.commit() ! {
             this.rollback() _
             throw E
@@ -304,6 +401,7 @@
 
     /// Closes the connection.
     + fn close() {
+        this.clear_statement_cache()
         this.driver.close()
     }
 
@@ -325,7 +423,7 @@
     }
 }
 
-// How many statements a Db remembers
+// How many statements a Db remembers by default
 value STATEMENT_CACHE (256)
 
 class NamedStatement {

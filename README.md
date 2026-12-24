@@ -69,11 +69,11 @@ made with `sql.Value.of_blob` or `sql.Value.of_blob_bytes(slice)`, a list with `
 
 ## Values by name
 
-Every statement takes its values by name. A name may appear more than once, and an array becomes
+Every statement takes its values by name (`:name` or `@name`). A name may appear more than once, and an array becomes
 a list, so an `IN` takes any number of ids from one placeholder:
 
 ```rust
-let orders = db.all("SELECT * FROM orders WHERE customer = :who AND status IN (:statuses) OR referrer = :who", .{
+let orders = db.all("SELECT * FROM orders WHERE customer = :who AND status IN (:statuses) OR referrer = @who", .{
     "who" => 7
     "statuses" => Array[String]{ "new", "paid" }
 }) ! panic("%{E.message}")
@@ -82,11 +82,12 @@ let found = db.all("SELECT * FROM users WHERE id IN (:ids)", .{ "ids" => ids }) 
 ```
 
 An empty list becomes `NULL`, so `IN (:ids)` matches nothing and `NOT IN (:ids)` matches nothing
-either. Text in quotes (with MySQL's backslash escapes) and Postgres casts such as `::int` are left alone, and a `?` of your own,
-such as the Postgres JSON operator, stays what it is. A name without a value throws `syntax`.
-`sql.named(statement, values, dialect)` does the conversion by itself, for code that passes the
-statement on, and `sql.named_into(statement, values, out, args, dialect)` appends into a reusable
-`ByteBuffer` and `Array[Value]`.
+either. Text in quotes (with MySQL's backslash escapes), Postgres casts (`::int`), MySQL system
+variables (`@@version`), and Postgres JSON operators (`?`, `@>`, `<@`) are left alone. A name
+without a value throws `syntax`. `sql.named(statement, values, dialect)` and
+`sql.named_for(statement, record, dialect)` (binding from a struct/class via `sql.params_of`)
+do the conversion by themselves, and `sql.named_into(statement, values, out, args, dialect)`
+appends into a reusable `ByteBuffer` and `Array[Value]`.
 
 ## Prepared statements and fast paths
 
@@ -103,22 +104,24 @@ let find = db.prepare("SELECT * FROM users WHERE id = :id") ! panic("%{E.message
 let user = find.one(.{ "id" => 7 }) ! panic("%{E.message}")
 ```
 
-A statement has `exec`, `query`, `all`, `one`, `value`, `each_row`, and streaming typed scans
-(`all_to[T]`, `one_to[T]`, `each_to[T]`), like the database. Every name needs a value, and a list
-cannot be bound to a prepared statement.
+A statement has `exec`, `query`, `all`, `one`, `value`, `scalar[T]`, `each_row`, and streaming typed scans
+(`all_to[T]`, `one_to[T]`, `each_to[T]`), like the database. Use `db.prepare_cached(sql)` to reuse
+parsed `Statement` objects per connection (up to `db.statement_cache_size`, default 256; reset with
+`db.clear_statement_cache()`). Every name needs a value, and a list cannot be bound to a prepared statement.
 
 For hot paths that want zero map or placeholder-scan overhead, every layer provides safe
 positional / buffer-reusing APIs alongside the named ones:
 
 - **`Db` & `Tx` positional fast paths**: `exec_raw`, `query_raw`, `all_raw`, `one_raw`,
-  `value_raw`, `each_row_raw`, `all_raw_to[T]`, `one_raw_to[T]`, and `each_raw_to[T]` take
+  `value_raw`, `scalar_raw[T]`, `each_row_raw`, `all_raw_to[T]`, `one_raw_to[T]`, and `each_raw_to[T]` take
   driver placeholders (`?` or `$1`) and `Array[sql.Value]` directly.
 - **`Statement` positional & batch fast paths**: `exec_args`, `query_args`, `all_args`,
-  `one_args`, `value_args`, `each_row_args`, `all_args_to[T]`, `one_args_to[T]`, `each_args_to[T]`,
+  `one_args`, `value_args`, `scalar_args[T]`, `each_row_args`, `all_args_to[T]`, `one_args_to[T]`, `each_args_to[T]`,
   plus `exec_many(rows)` and `exec_many_args(rows)` for batched execution reusing a single
   argument buffer.
-- **Buffer-reusing builders**: `sql.named_into(...)`, `query.to_sql_args(dialect)` (single-pass
-  SQL + args), and `query.build_into(out, args, dialect)`.
+- **Buffer-reusing builders**: `sql.named_into(...)`, `sql.quote_identifier_into(...)`,
+  `query.to_sql_args(dialect)` (single-pass SQL + args), `query.build_into(out, args, dialect)`,
+  and `query.build_into_writer(writer, args, dialect)`.
 
 ## The query builder
 
@@ -218,23 +221,27 @@ db.delete_from("users")
     .run() ! panic("%{E.message}")
 ```
 
-## Joins, pages and upserts
+## Joins, CTEs, subqueries, set operations, pages and upserts
 
 ```rust
-query.distinct()                                        // SELECT DISTINCT
-query.join_on("posts", "posts.user_id = users.id")      // JOIN posts ON ...
-query.left_join("teams", "teams.id = users.team_id")    // LEFT JOIN teams ON ...
-query.right_join("orgs", "orgs.id = users.org_id")      // RIGHT JOIN orgs ON ...
-query.cross_join("roles")                               // CROSS JOIN roles
+query.distinct()                                        // SELECT DISTINCT (or distinct_on("team_id"))
+query.add_select("users.email")                         // append columns to SELECT
+query.with("active", active_subquery)                   // WITH / with_raw / with_recursive
+query.from_subquery(sub, "u")                           // FROM (...) AS u
+query.join_on("posts", "posts.user_id = users.id")      // JOIN / inner_join / left_join / right_join / full_join / cross_join
+query.where_in_subquery("id", ids_subquery)             // IN / NOT IN (subquery) & where_exists / where_not_exists
 query.where_between("age", 18, 65)                      // age BETWEEN ? AND ?
-query.for_update()                                      // FOR UPDATE (or for_share())
+query.union(other)                                      // UNION / union_all / intersect / except
+query.for_update().skip_locked()                        // FOR UPDATE / FOR SHARE + SKIP LOCKED / NOWAIT
 query.page(2, 20)                                       // LIMIT 20 OFFSET 20, counting from page 1
 let total = query.count() ! panic("%{E.message}")       // the same query as a count(*)
 let any = query.exists() ! panic("%{E.message}")        // fast SELECT 1 ... LIMIT 1
 ```
 
 `count` runs the query the caller built — its table, joins and conditions — without the order,
-limit and offset, which is the number that belongs next to a page of rows.
+limit and offset, which is the number that belongs next to a page of rows. Bulk inserts support
+`values_many(rows)`, zero-map `values_rows(columns, rows)`, `insert_select(columns, subquery)`,
+and `returning(...)` works on `INSERT`, `UPDATE`, and `DELETE`.
 
 An upsert is written differently by every one of these databases, and the builder writes the
 right one:
@@ -243,10 +250,11 @@ right one:
 db.insert_into("counters")
     .values(.{ "name" => "visits", "n" => 1 })
     .on_conflict_update(.{ "name" }, .{ "n" })
+    .on_conflict_where("counters.n < :cap", .{ "cap" => 100 })
     .run() ! panic("%{E.message}")
 
 // SQLite, Postgres: INSERT INTO counters (name, n) VALUES (?, ?)
-//                   ON CONFLICT (name) DO UPDATE SET n = excluded.n
+//                   ON CONFLICT (name) DO UPDATE SET n = excluded.n WHERE counters.n < ?
 // MySQL:            INSERT INTO counters (name, n) VALUES (?, ?)
 //                   ON DUPLICATE KEY UPDATE n = VALUES(n)
 ```
@@ -316,15 +324,22 @@ let users = db.all_to[User]("SELECT id, full_name, nickname, is_active FROM user
 let first = db.one_to[User]("SELECT id, full_name, nickname, is_active FROM users WHERE id = :id", .{ "id" => 1 }) ! panic("%{E.message}")
 ```
 
-`all_to[T]`, `one_to[T]`, and `each_to[T]` (available on `Db`, `Tx`, `Statement`, and `Query`)
+`all_to[T]`, `one_to[T]`, `each_to[T]`, and `scalar[T]` (available on `Db`, `Tx`, `Statement`, and `Query`)
 stream rows directly into `T` reusing a single row map and scanning numeric fields directly
-without intermediate `json.Value` allocations. `sql.row_to[T](row)` and `sql.rows_to[T](rows)`
-are also available when you already have `Map[Value]` rows.
+without intermediate `json.Value` allocations. Top-level helpers `sql.scan_all[T]`,
+`sql.scan_one[T]`, `sql.scan_optional[T]`, `sql.scan_scalar[T]`, `sql.scan_scalars[T]`,
+`sql.each_row[T]`, `sql.row_to[T](row)`, and `sql.rows_to[T](rows)` work directly on `Rows` or
+`Map[Value]`. For maximum throughput across many rows or queries, `sql.RowScanner[T]` caches
+field metadata, boolean flags, scratch buffers, and (with optional `sql.ColumnarRows`) O(1)
+column-to-field indices.
 
 Fields are matched by name unless overridden with `$tag(sql: "col_name")`. Use `$tag(sql: "-")` to
-skip a field (keeping its default value on scan) and `$tag(omitempty)` to omit zero, empty, or
-null fields in `values_of` (and accept missing/NULL columns when the field has a default). `sql`
-tags are independent of `json` tags: if no `sql` tag is present, the field name is used.
+skip a field (keeping its default value on scan), `$tag(inline)` (with optional `$tag(sql_prefix: "addr_")`)
+to flatten embedded/nested structs into columns of the parent row, and `$tag(omitempty)` to omit zero,
+empty, or null fields in `values_of` (and accept missing/NULL columns when the field has a default).
+`sql` tags are independent of `json` tags: if no `sql` tag is present, the field name is used.
+Use `sql.params_of(record)` to bind all non-skipped fields (including zero/false `omitempty` fields)
+to named query parameters.
 
 Boolean fields accept both Postgres booleans and SQLite/MySQL `0`/`1` integers automatically; pass
 `bool_columns` (e.g. `sql.rows_to[User](rows, .{ "is_active" })`) when a column stores text
@@ -371,8 +386,11 @@ tx.commit() !>
 A `Tx` takes the same statements, streaming helpers, and builders as a `Db`, rejects use after
 `commit`/`rollback`/`close` with `.closed`, and supports nested savepoints via
 `tx.savepoint(name)`, `tx.release(name)`, `tx.rollback_to(name)`, and composable
-`tx.transaction(fn(inner: sql.Tx) !sql.Error { ... })`. The plain `begin`, `commit` and
-`rollback` are there as well, for a transaction that is handed around by something else.
+`tx.transaction(fn(inner: sql.Tx) !sql.Error { ... })`. Use `db.with_tx(work, options)` /
+`db.with_tx_result[T](work, options)` / `db.begin_transaction_with(options)` with `sql.TxOptions`
+for dialect-aware `IsolationLevel`, `read_only`, automatic savepoints on nested calls, and
+automatic retries (`max_retries`) on serialization failures and deadlocks. The plain `begin`,
+`commit` and `rollback` are there as well, for a transaction that is handed around by something else.
 
 ## Migrations
 
@@ -383,12 +401,19 @@ let done = migrator.migrate() ! panic("Migration failed: %{E.message}")
 each done as name : println("ran " + name)
 ```
 
-`#embed_dir` puts the files inside the program, so no directory has to exist where it runs. They
-run in the order of their names (`0001-users.sql`, `0002-posts.sql`, ...), each in a
-transaction by default (use `add_no_transaction(name, sql)` for statements such as Postgres
-`CREATE INDEX CONCURRENTLY` or SQLite `PRAGMA foreign_keys = OFF`), and the names that ran are
-kept in a `schema_migrations` table so a second run does nothing. `pending()` says what a run
-would do. A file is split into statements on `;`, except inside text, comments, `$$` bodies and
+`#embed_dir` puts the files inside the program, so no directory has to exist where it runs;
+`migrator.add_dir("migrations")` also loads `.sql` files directly from disk. Migrations run in
+the order of their names (`0001-users.sql`, `0002-posts.sql`, ...), each in a transaction by
+default (use `add_no_transaction(name, sql)` for statements such as Postgres
+`CREATE INDEX CONCURRENTLY` or SQLite `PRAGMA foreign_keys = OFF`), and applied names and
+SHA-256 checksums are kept in `schema_migrations`.
+
+Reversible migrations are supported via `add_reversible(name, up, down)`, paired `.up.sql` /
+`.down.sql` files, or `-- +migrate Up` / `-- +migrate Down` (`-- migrate:up` / `-- migrate:down`)
+sections: call `migrate_up(steps)`, `migrate_down(steps)` / `rollback(steps)`, `migrate_to(target)`,
+`pending()`, `applied()`, `status()`, and `verify()` (or `migrator.verify_checksums = true`).
+Use `migrator.with_lock(lock, unlock)` or `migrator.use_advisory_lock()` to coordinate concurrent
+runners. A file is split into statements on `;`, except inside text, comments, `$$` bodies and
 the `BEGIN ... END` of a trigger or procedure, and runs raw without `:name` placeholder expansion.
 
 ## Pools
@@ -406,11 +431,14 @@ fn handler(req: http.Request) http.Response {
 ```
 
 A pool belongs to one thread, like the connections in it, so a server gives every worker thread
-its own through a `global`. `get` suspends on a waker when the pool is at `max_connections` and
-wakes immediately when a connection returns. Use `pool.with(work)` for automatic borrow/return
-(discarding broken `.closed`/`.connect` connections), `pool.discard(db)` to drop a broken
-connection, `pool.close()` for graceful shutdown, and `max_idle_ms` / `max_lifetime_ms` to retire
-aging connections without per-checkout ping overhead.
+its own through a `global`. `get` suspends in O(1) FIFO order on a `Deque` waker queue when the
+pool is at `max_connections` and wakes immediately when a connection returns. Use `pool.with` /
+`pool.with_conn` / `pool.with_result[T]` for automatic borrow/return, `pool.with_tx` /
+`pool.with_tx_result[T]` for pooled transactions with `TxOptions` (discarding broken `.closed` /
+`.connect` connections), `pool.stats()` for `PoolStats` metrics, `pool.warm(count)` to pre-open
+connections, `pool.evict_expired()` to proactively retire aged idle connections, `pool.discard(db)`
+to drop a broken connection, `pool.close()` for graceful shutdown, and `max_idle_ms` /
+`max_lifetime_ms` / `check_on_get` to manage connection health.
 
 ## Errors
 

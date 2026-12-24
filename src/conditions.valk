@@ -1,10 +1,12 @@
 // What a ConditionPart holds
-value PART_COMPARE (0) // column operator value
-value PART_TEST (1)    // column followed by fixed text, such as ` IS NULL`
-value PART_IN (2)      // column [NOT] IN (list)
-value PART_RAW (3)     // SQL of the caller, with optional named values
+value PART_COMPARE (0)     // column operator value
+value PART_TEST (1)        // column followed by fixed text, such as ` IS NULL`
+value PART_IN (2)          // column [NOT] IN (list)
+value PART_RAW (3)         // SQL of the caller, with optional named values
 value PART_GROUP (4)
-value PART_BETWEEN (5) // column [NOT] BETWEEN low AND high
+value PART_BETWEEN (5)     // column [NOT] BETWEEN low AND high
+value PART_IN_SUBQUERY (6) // column [NOT] IN (subquery)
+value PART_EXISTS (7)      // [NOT] EXISTS (subquery)
 
 // One part of a `WHERE` or `HAVING`. Its text is written straight into the statement when the
 // query is built, so adding a condition allocates nothing but the part itself.
@@ -21,6 +23,7 @@ class ConditionPart {
     named_values: ?Map[Value] (null)
     sql: String ("")
     group: ?Conditions (null)
+    subquery: ?Query (null)
 
     fn clone() ConditionPart {
         let vals: ?Array[Value] = null
@@ -31,6 +34,7 @@ class ConditionPart {
             vals = copied
         }
         let grp = this.group
+        let sub = this.subquery
         return ConditionPart {
             or: this.or
             kind: this.kind
@@ -41,6 +45,7 @@ class ConditionPart {
             named_values: copy_named_values(this.named_values)
             sql: this.sql
             group: isset(grp) ? grp.clone() : null
+            subquery: isset(sub) ? sub.clone() : null
         }
     }
 }
@@ -88,13 +93,6 @@ class ConditionPart {
     /// `not ilike`, `in` and `not in`. A null value becomes `IS NULL` (`IS NOT NULL` with `!=`
     /// or `<>`), and a list (an array) becomes `IN (...)`.
     ///
-    /// ```valk
-    /// w.where("name", "Ada")
-    /// w.where("age", ">=", 18)
-    /// w.where("deleted_at", null)          // deleted_at IS NULL
-    /// w.where("id", ids)                   // id IN (...)
-    /// ```
-    ///
     /// The column is written as it is given, so it may be `users.id`; it must come from the
     /// program, never from the input it is handling.
     + fn where(column: String, operator_or_value: ?Value, value: ?Value (not_given())) SELF {
@@ -109,10 +107,6 @@ class ConditionPart {
 
     /// Adds a condition written in SQL, with `AND`, for what `where` cannot say. Values go in by
     /// name, as in `Db.exec`.
-    ///
-    /// ```valk
-    /// w.where_raw("lower(email) = :email OR phone = :phone", .{ "email" => email, "phone" => phone })
-    /// ```
     + fn where_raw(condition: String, values: ?Map[Value] (null)) SELF {
         this.add_raw(false, condition, values)
         return this
@@ -124,12 +118,12 @@ class ConditionPart {
     }
 
     /// Adds a group of conditions with `AND`, written in brackets.
-    + fn group(build: fn(Conditions)()) SELF {
+    + fn group(build: local fn(Conditions)()) SELF {
         this.add_group(false, build)
         return this
     }
     /// Adds a group of conditions with `OR`, written in brackets.
-    + fn or_group(build: fn(Conditions)()) SELF {
+    + fn or_group(build: local fn(Conditions)()) SELF {
         this.add_group(true, build)
         return this
     }
@@ -152,6 +146,48 @@ class ConditionPart {
     /// Adds `column NOT IN (...)` with `OR`. An empty list matches everything.
     + fn or_where_not_in(column: String, values: Array[Value]) SELF {
         this.add_in(true, column, values, true)
+        return this
+    }
+
+    /// Adds `column IN (<subquery>)` with `AND`.
+    + fn where_in_subquery(column: String, subquery: Query) SELF {
+        this.add(ConditionPart { kind: PART_IN_SUBQUERY, column: column, operator: " IN (", subquery: subquery.clone() })
+        return this
+    }
+    /// Adds `column IN (<subquery>)` with `OR`.
+    + fn or_where_in_subquery(column: String, subquery: Query) SELF {
+        this.add(ConditionPart { or: true, kind: PART_IN_SUBQUERY, column: column, operator: " IN (", subquery: subquery.clone() })
+        return this
+    }
+    /// Adds `column NOT IN (<subquery>)` with `AND`.
+    + fn where_not_in_subquery(column: String, subquery: Query) SELF {
+        this.add(ConditionPart { kind: PART_IN_SUBQUERY, column: column, operator: " NOT IN (", subquery: subquery.clone() })
+        return this
+    }
+    /// Adds `column NOT IN (<subquery>)` with `OR`.
+    + fn or_where_not_in_subquery(column: String, subquery: Query) SELF {
+        this.add(ConditionPart { or: true, kind: PART_IN_SUBQUERY, column: column, operator: " NOT IN (", subquery: subquery.clone() })
+        return this
+    }
+
+    /// Adds `EXISTS (<subquery>)` with `AND`.
+    + fn where_exists(subquery: Query) SELF {
+        this.add(ConditionPart { kind: PART_EXISTS, operator: "EXISTS (", subquery: subquery.clone() })
+        return this
+    }
+    /// Adds `EXISTS (<subquery>)` with `OR`.
+    + fn or_where_exists(subquery: Query) SELF {
+        this.add(ConditionPart { or: true, kind: PART_EXISTS, operator: "EXISTS (", subquery: subquery.clone() })
+        return this
+    }
+    /// Adds `NOT EXISTS (<subquery>)` with `AND`.
+    + fn where_not_exists(subquery: Query) SELF {
+        this.add(ConditionPart { kind: PART_EXISTS, operator: "NOT EXISTS (", subquery: subquery.clone() })
+        return this
+    }
+    /// Adds `NOT EXISTS (<subquery>)` with `OR`.
+    + fn or_where_not_exists(subquery: Query) SELF {
+        this.add(ConditionPart { or: true, kind: PART_EXISTS, operator: "NOT EXISTS (", subquery: subquery.clone() })
         return this
     }
 
@@ -251,7 +287,7 @@ class ConditionPart {
         this.add(ConditionPart { or: or, kind: PART_RAW, sql: condition, named_values: copy_named_values(values) })
     }
 
-    fn add_group(or: bool, build: fn(Conditions)()) {
+    fn add_group(or: bool, build: local fn(Conditions)()) {
         let group = Conditions {}
         build(group)
         if group.problem.length > 0 : this.note(group.problem)
@@ -282,54 +318,27 @@ class ConditionPart {
         if this.problem.length == 0 : this.problem = problem
     }
 
+    fn check_subqueries() !Error {
+        let parts = this.parts ?? return
+        each parts as part {
+            let grp = part.group
+            if isset(grp) : grp.check_subqueries() !>
+            let sub = part.subquery
+            if isset(sub) : sub.check() !>
+        }
+    }
+
     // Writes the conditions and collects their values in the order the statement takes them
     fn render(out: ByteBuffer, args: Array[Value], dialect: Dialect) {
-        let parts = this.parts ?? return
-        each parts as part, index {
-            if index > 0 : out.write(part.or ? " OR " : " AND ")
-            out.write_byte('(')
-            let kind = part.kind
-            if kind == PART_COMPARE {
-                out.write(part.column)
-                out.write_byte(' ')
-                out.write(part.operator)
-                out.write_byte(' ')
-                write_placeholder(out, args, part.value, dialect)
-            } else if kind == PART_TEST {
-                out.write(part.column)
-                out.write(part.operator)
-            } else if kind == PART_IN {
-                out.write(part.column)
-                out.write(part.operator)
-                let values = part.values
-                if isset(values) {
-                    each values as value, i {
-                        if i > 0 : out.write(", ")
-                        write_placeholder(out, args, value, dialect)
-                    }
-                }
-                out.write_byte(')')
-            } else if kind == PART_BETWEEN {
-                out.write(part.column)
-                out.write(part.operator)
-                let values = part.values
-                let low = isset(values) ? (values.get(0) ! Value.null()) : Value.null()
-                let high = isset(values) ? (values.get(1) ! Value.null()) : Value.null()
-                write_placeholder(out, args, low, dialect)
-                out.write(" AND ")
-                write_placeholder(out, args, high, dialect)
-            } else if kind == PART_RAW {
-                write_raw_fragment(out, args, part.sql, part.named_values, dialect)
-            } else {
-                let group = part.group
-                if isset(group) : group.render(out, args, dialect)
-            }
-            out.write_byte(')')
-        }
+        this.render_impl(out, args, dialect, false) _
     }
 
     // Like `render`, but throws `.syntax` when a raw fragment references a missing placeholder
     fn render_checked(out: ByteBuffer, args: Array[Value], dialect: Dialect) !Error {
+        this.render_impl(out, args, dialect, true) !>
+    }
+
+    fn render_impl(out: ByteBuffer, args: Array[Value], dialect: Dialect, checked: bool) !Error {
         let parts = this.parts ?? return
         each parts as part, index {
             if index > 0 : out.write(part.or ? " OR " : " AND ")
@@ -365,10 +374,22 @@ class ConditionPart {
                 out.write(" AND ")
                 write_placeholder(out, args, high, dialect)
             } else if kind == PART_RAW {
-                named_into(part.sql, part.named_values, out, args, dialect) !>
+                if checked : named_into(part.sql, part.named_values, out, args, dialect) !>
+                else : write_raw_fragment(out, args, part.sql, part.named_values, dialect)
+            } else if kind == PART_IN_SUBQUERY {
+                out.write(part.column)
+                out.write(part.operator)
+                let sub = part.subquery
+                if isset(sub) : sub.build_impl(out, args, dialect, checked) !>
+                out.write_byte(')')
+            } else if kind == PART_EXISTS {
+                out.write(part.operator)
+                let sub = part.subquery
+                if isset(sub) : sub.build_impl(out, args, dialect, checked) !>
+                out.write_byte(')')
             } else {
                 let group = part.group
-                if isset(group) : group.render_checked(out, args, dialect) !>
+                if isset(group) : group.render_impl(out, args, dialect, checked) !>
             }
             out.write_byte(')')
         }

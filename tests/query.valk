@@ -854,3 +854,147 @@ test "Tx savepoints, nested transactions, parity methods, and use-after-close re
     dangling.all() ! { closed_q = E is .closed }
     assert(closed_q)
 }
+
+test "Query builder: CTEs, DISTINCT ON, FULL JOIN, set operations, locking modifiers, subqueries, bulk insert, and writer" {
+    // 1. DISTINCT ON, add_select, FULL OUTER JOIN, FOR UPDATE SKIP LOCKED / NOWAIT
+    let q1 = sql.Query.select("team_id")
+        .add_select("name")
+        .distinct_on("team_id")
+        .from("users")
+        .full_join("orgs", "orgs.id = users.org_id AND orgs.region = :r", .{ "r" => "eu" })
+        .where("users.active", true)
+        .order_by("team_id, created_at DESC")
+        .for_update()
+        .skip_locked()
+    let sql1, args1 = q1.to_sql_args(sql.Dialect.postgres)
+    assert(sql1 == "SELECT DISTINCT ON (team_id) team_id, name FROM users FULL OUTER JOIN orgs ON orgs.id = users.org_id AND orgs.region = $1 WHERE (users.active = $2) ORDER BY team_id, created_at DESC FOR UPDATE SKIP LOCKED")
+    assert(args1.length == 2 && (args1.get(0) ! sql.Value.null()).to_string() == "eu")
+
+    let q_nowait = sql.Query.select().from("jobs").for_share().nowait()
+    assert(q_nowait.to_sql() == "SELECT * FROM jobs FOR SHARE NOWAIT")
+    let q_skip_only = sql.Query.select().from("jobs").skip_locked()
+    assert(q_skip_only.to_sql() == "SELECT * FROM jobs FOR UPDATE SKIP LOCKED")
+
+    // 2. CTEs (WITH and WITH RECURSIVE) + sequential Postgres placeholders
+    let active_cte = sql.Query.select("id, org_id").from("users").where("active", true)
+    let cte_query = sql.Query.select("active_users.id, orgs.name")
+        .with("active_users", active_cte)
+        .with_raw("recent", "SELECT id FROM events WHERE score > :min", .{ "min" => 10 })
+        .from("active_users")
+        .join_on("orgs", "orgs.id = active_users.org_id")
+        .where("orgs.tier", "pro")
+    let cte_sql, cte_args = cte_query.to_sql_args(sql.Dialect.postgres)
+    assert(cte_sql == "WITH active_users AS (SELECT id, org_id FROM users WHERE (active = $1)), recent AS (SELECT id FROM events WHERE score > $2) SELECT active_users.id, orgs.name FROM active_users JOIN orgs ON orgs.id = active_users.org_id WHERE (orgs.tier = $3)")
+    assert(cte_args.length == 3)
+    assert((cte_args.get(1) ! sql.Value.null()).to_int() == 10)
+    assert((cte_args.get(2) ! sql.Value.null()).to_string() == "pro")
+
+    let rec_base = sql.Query.select("1 AS n").union_all(sql.Query.select("n + 1").from("nums").where("n", "<", 5))
+    let rec_q = sql.Query.select("n").with_recursive("nums", rec_base).from("nums")
+    assert(rec_q.to_sql() == "WITH RECURSIVE nums AS (SELECT 1 AS n UNION ALL SELECT n + 1 FROM nums WHERE (n < ?)) SELECT n FROM nums")
+
+    // 3. Set operations: UNION, UNION ALL, INTERSECT, EXCEPT + outer ORDER BY / LIMIT
+    let s_a = sql.Query.select("id").from("admins").where("org_id", 1)
+    let s_b = sql.Query.select("id").from("editors").where("org_id", 2)
+    let s_c = sql.Query.select("id").from("banned").where("reason", "spam")
+    let compound = s_a.union(s_b).except(s_c).order_by("id ASC").limit(10).offset(5)
+    let comp_sql, comp_args = compound.to_sql_args(sql.Dialect.postgres)
+    assert(comp_sql == "SELECT id FROM admins WHERE (org_id = $1) UNION SELECT id FROM editors WHERE (org_id = $2) EXCEPT SELECT id FROM banned WHERE (reason = $3) ORDER BY id ASC LIMIT 10 OFFSET 5")
+    assert(comp_args.length == 3)
+
+    let inter = sql.Query.select("id").from("a").intersect(sql.Query.select("id").from("b"))
+    assert(inter.to_sql() == "SELECT id FROM a INTERSECT SELECT id FROM b")
+
+    // count() and exists() on compound and distinct_on queries
+    let drv = fake()
+    drv.dialect_kind = sql.Dialect.postgres
+    let db = fake_db(drv)
+    drv.answer = .{ row(.{ "n" => sql.Value.of_int(7) }) }
+    let comp_cnt = compound.clone().on(db).count() ! { println(E.message) assert(false) return }
+    assert(comp_cnt == 7)
+    assert((drv.statements.get(0) ! "").starts_with("SELECT count(*) AS n FROM (SELECT id FROM admins"))
+    let comp_ex = compound.clone().on(db).exists() ! { println(E.message) assert(false) return }
+    assert(comp_ex)
+    assert((drv.statements.get(1) ! "").starts_with("SELECT 1 FROM (SELECT id FROM admins"))
+    let don_cnt = q1.clone().on(db).count() ! { println(E.message) assert(false) return }
+    assert(don_cnt == 7)
+    assert((drv.statements.get(2) ! "").contains("SELECT DISTINCT ON (team_id)"))
+
+    // 4. Subqueries: FROM (subquery) AS alias, WHERE IN (subquery), WHERE EXISTS (subquery)
+    let inner_orders = sql.Query.select("user_id").from("orders").where("total", ">", 100)
+    let inner_flags = sql.Query.select("1").from("flags").where_raw("flags.user_id = u.id AND flags.kind = :k", .{ "k" => "vip" })
+    let sub_q = sql.Query.select("u.id")
+        .from_subquery(sql.Query.select("id, active").from("users").where("tenant", 3), "u")
+        .where_in_subquery("u.id", inner_orders)
+        .where_exists(inner_flags)
+        .or_where_not_exists(sql.Query.select("1").from("blocks").where("user_id", 0))
+    let sub_sql, sub_args = sub_q.to_sql_args(sql.Dialect.postgres)
+    assert(sub_sql == "SELECT u.id FROM (SELECT id, active FROM users WHERE (tenant = $1)) AS u WHERE (u.id IN (SELECT user_id FROM orders WHERE (total > $2))) AND (EXISTS (SELECT 1 FROM flags WHERE (flags.user_id = u.id AND flags.kind = $3))) OR (NOT EXISTS (SELECT 1 FROM blocks WHERE (user_id = $4)))")
+    assert(sub_args.length == 4)
+
+    // Invalid CTE name and invalid from_subquery alias rejected by check()
+    let bad_cte_err = false
+    db.select().with("bad; DROP TABLE u", sql.Query.select("1")).from("t").all() ! { bad_cte_err = E is .syntax }
+    assert(bad_cte_err)
+    let bad_alias_err = false
+    db.select().from_subquery(sql.Query.select("1"), "x; DROP TABLE u").all() ! { bad_alias_err = E is .syntax }
+    assert(bad_alias_err)
+
+    // 5. Bulk multi-row inserts (`values_many`, `values_rows`), `insert_select`, conditional upsert, UPDATE/DELETE RETURNING
+    let bulk_rows = sql.Query.insert_into("items")
+        .values_rows(.{ "name", "qty" }, .{
+            .{ sql.Value.of("pen"), sql.Value.of_int(10) }
+            .{ sql.Value.of("book"), sql.Value.of_int(3) }
+        })
+        .on_conflict_update(.{ "name" }, .{ "qty" })
+        .on_conflict_where("items.qty < :cap", .{ "cap" => 100 })
+        .returning("id")
+    let bulk_sql, bulk_args = bulk_rows.to_sql_args(sql.Dialect.postgres)
+    assert(bulk_sql == "INSERT INTO items (name, qty) VALUES ($1, $2), ($3, $4) ON CONFLICT (name) DO UPDATE SET qty = excluded.qty WHERE items.qty < $5 RETURNING id")
+    assert(bulk_args.length == 5 && (bulk_args.get(4) ! sql.Value.null()).to_int() == 100)
+
+    let bulk_maps = sql.Query.insert_into("tags").values_many(.{
+        .{ "name" => "a" }
+        .{ "name" => "b" }
+    })
+    assert(bulk_maps.to_sql() == "INSERT INTO tags (name) VALUES (?), (?)")
+
+    let ins_sel = sql.Query.insert_into("archive")
+        .insert_select(.{ "id", "name" }, sql.Query.select("id, name").from("users").where("archived", true))
+    let is_sql, is_args = ins_sel.to_sql_args(sql.Dialect.postgres)
+    assert(is_sql == "INSERT INTO archive (id, name) SELECT id, name FROM users WHERE (archived = $1)")
+    assert(is_args.length == 1)
+
+    // UPDATE ... RETURNING and DELETE ... RETURNING
+    let upd_ret = sql.Query.update("users").set("active", false).where("id", 5).returning("id, active")
+    assert(upd_ret.to_sql(sql.Dialect.postgres) == "UPDATE users SET active = $1 WHERE (id = $2) RETURNING id, active")
+    let del_ret = sql.Query.delete_from("users").where("id", 5).returning("id")
+    assert(del_ret.to_sql(sql.Dialect.postgres) == "DELETE FROM users WHERE (id = $1) RETURNING id")
+
+    // values_rows mismatch error
+    let bad_row_err = false
+    db.insert_into("items").values_rows(.{ "a", "b" }, .{ .{ sql.Value.of_int(1) } }).run() ! { bad_row_err = E is .syntax }
+    assert(bad_row_err)
+
+    // 6. build_into_writer (ByteBuffer fast path + custom io.Writer) & Query.scalar[T]
+    let w_bb = ByteBuffer.new(64)
+    let w_args: Array[sql.Value] = .{}
+    let wn1 = sql.Query.select("id").from("t").where("a", 1).build_into_writer(w_bb, w_args, sql.Dialect.postgres) ! { assert(false) return }
+    assert(w_bb.to_string() == "SELECT id FROM t WHERE (a = $1)" && wn1 == w_bb.length && w_args.length == 1)
+
+    let sw = SmallWriter {}
+    let w_args2: Array[sql.Value] = .{}
+    let wn2 = sql.Query.select("id").from("t").where("a", 2).build_into_writer(sw, w_args2, sql.Dialect.sqlite) ! { assert(false) return }
+    assert(sw.buf.to_string() == "SELECT id FROM t WHERE (a = ?)" && wn2 == sw.buf.length && w_args2.length == 1)
+
+    drv.answer = .{ row(.{ "n" => sql.Value.of_int(123) }) }
+    let sc = db.select("count(*) AS n").from("users").scalar[uint]() ! { println(E.message) assert(false) return }
+    assert(sc == 123)
+
+    // 7. clone() isolates CTEs, unions, subqueries, and lock modifiers
+    let orig = sql.Query.select("id").from("t").with("c", sql.Query.select("1")).for_update()
+    let copy = orig.clone()
+    copy.skip_locked().union(sql.Query.select("id").from("t2"))
+    assert(!orig.to_sql().contains("SKIP LOCKED") && !orig.to_sql().contains("UNION"))
+    assert(copy.to_sql().contains("SKIP LOCKED") && copy.to_sql().contains("UNION"))
+}

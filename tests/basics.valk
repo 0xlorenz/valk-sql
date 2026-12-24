@@ -401,3 +401,188 @@ test "Db raw positional fast paths" {
     }) ! { assert(false) return }
     assert(seen == 2 && ids.sum() == 3)
 }
+
+class ParamFilter {
+    id: uint $tag(omitempty)
+    active: bool (false) $tag(omitempty)
+    role: String ("member") $tag(sql: "user_role")
+    ignored: String ("x") $tag(sql: "-")
+}
+
+test "Named @params, named_for, params_of, quote_identifier_into, prepare_cached, and scalar" {
+    // @name parameters across dialects, leaving @@vars, JSONB @>, emails, and word@word intact
+    let q_lite, a_lite = sql.named("SELECT * FROM users WHERE name = @name AND id IN (@ids) AND email != 'a@b.com'", .{
+        "name" => "Ada"
+        "ids" => Array[int]{ 1, 2, 3 }
+    }) ! { println(E.message) assert(false) return }
+    assert(q_lite == "SELECT * FROM users WHERE name = ? AND id IN (?, ?, ?) AND email != 'a@b.com'")
+    assert(a_lite.length == 4)
+
+    let q_pg, a_pg = sql.named("SELECT @@version, data @> :doc, id FROM t WHERE org = @org AND role = :role", .{
+        "doc" => "{}"
+        "org" => 7
+        "role" => "admin"
+    }, sql.Dialect.postgres) ! { println(E.message) assert(false) return }
+    assert(q_pg == "SELECT @@version, data @> $1, id FROM t WHERE org = $2 AND role = $3")
+    assert(a_pg.length == 3)
+
+    // Missing @name reports @prefix
+    let miss_at = ""
+    sql.named("SELECT @missing", .{}) ! { miss_at = E.message }
+    assert(miss_at == "No value for the placeholder '@missing'")
+
+    // named_for and params_of include zero/false omitempty fields (unlike values_of)
+    let filter = ParamFilter { id: 0, active: false, role: "admin", ignored: "nope" }
+    let pmap = sql.params_of(filter)
+    assert(pmap.has("id") && (pmap.get("id") ! sql.Value.null()).to_int() == 0)
+    assert(pmap.has("active") && !(pmap.get("active") ! sql.Value.null()).to_bool())
+    assert((pmap.get("user_role") ! sql.Value.null()).to_string() == "admin")
+    assert(!pmap.has("ignored"))
+
+    let nf_sql, nf_args = sql.named_for("SELECT * FROM u WHERE id >= :id AND active = @active AND role = :user_role", filter, sql.Dialect.postgres) ! {
+        println(E.message)
+        assert(false)
+        return
+    }
+    assert(nf_sql == "SELECT * FROM u WHERE id >= $1 AND active = $2 AND role = $3")
+    assert(nf_args.length == 3)
+
+    // quote_identifier_into with ByteBuffer fast path and custom io.Writer
+    let bb = ByteBuffer.new(32)
+    let n1 = sql.quote_identifier_into("public.we\"ird", bb, sql.Dialect.postgres) ! { assert(false) return }
+    assert(bb.to_string() == "\"public\".\"we\"\"ird\"" && n1 == bb.length)
+
+    let sw = SmallWriter {}
+    let n2 = sql.quote_identifier_into("db.order", sw, sql.Dialect.mysql) ! { assert(false) return }
+    assert(sw.buf.to_string() == "`db`.`order`" && n2 == 12)
+
+    // Db.prepare_cached, statement_cache_size, clear_statement_cache, Tx.prepare_cached
+    let driver = fake()
+    driver.dialect_kind = sql.Dialect.postgres
+    let db = fake_db(driver)
+    let s1 = db.prepare_cached("SELECT * FROM users WHERE id = @id") ! { assert(false) return }
+    let s2 = db.prepare_cached("SELECT * FROM users WHERE id = @id") ! { assert(false) return }
+    assert(s1 == s2)
+    s1.exec(.{ "id" => 9 }) ! { assert(false) return }
+    assert((driver.statements.get(0) ! "") == "SELECT * FROM users WHERE id = $1")
+    db.clear_statement_cache()
+    let s3 = db.prepare_cached("SELECT * FROM users WHERE id = @id") ! { assert(false) return }
+    assert(s3 != s1)
+
+    let tx = db.begin_transaction() ! { assert(false) return }
+    let stx = tx.prepare_cached("SELECT * FROM users WHERE id = @id") ! { assert(false) return }
+    assert(stx == s3)
+    tx.commit() ! { assert(false) return }
+
+    // Db.scalar & Db.scalar_raw
+    driver.answer = .{ row(.{ "total" => sql.Value.of_int(42) }) }
+    let cnt = db.scalar[uint]("SELECT count(*) AS total FROM users WHERE active = @a", .{ "a" => true }) ! { println(E.message) assert(false) return }
+    assert(cnt == 42)
+    let raw_cnt = db.scalar_raw[int]("SELECT count(*) FROM users") ! { assert(false) return }
+    assert(raw_cnt == 42)
+    driver.answer = .{}
+    let opt_s = db.scalar[?String]("SELECT name FROM users WHERE id = -1") ! { assert(false) return }
+    assert(!isset(opt_s))
+    let empty_err = false
+    db.scalar[int]("SELECT id FROM users WHERE id = -1") ! { empty_err = E is .error }
+    assert(empty_err)
+}
+
+test "Db.with_tx isolation levels, read_only, nested savepoints, and retries" {
+    // Postgres: SET TRANSACTION after BEGIN
+    let pg_drv = fake()
+    pg_drv.dialect_kind = sql.Dialect.postgres
+    let pg = fake_db(pg_drv)
+    pg.with_tx(fn(tx: sql.Tx) !sql.Error {
+        tx.exec("SELECT 1") !>
+    }, sql.TxOptions { isolation: sql.IsolationLevel.serializable, read_only: true }) ! { println(E.message) assert(false) return }
+    assert((pg_drv.transactions.get(0) ! "") == "begin")
+    assert((pg_drv.statements.get(0) ! "") == "SET TRANSACTION ISOLATION LEVEL SERIALIZABLE, READ ONLY")
+    assert((pg_drv.statements.get(1) ! "") == "SELECT 1")
+    assert((pg_drv.transactions.get(1) ! "") == "commit")
+
+    // MySQL: SET TRANSACTION before BEGIN
+    let my_drv = fake()
+    my_drv.dialect_kind = sql.Dialect.mysql
+    let my = fake_db(my_drv)
+    my.with_tx(fn(tx: sql.Tx) !sql.Error {
+        tx.exec("SELECT 1") !>
+    }, sql.TxOptions { isolation: sql.IsolationLevel.repeatable_read }) ! { println(E.message) assert(false) return }
+    assert((my_drv.statements.get(0) ! "") == "SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
+    assert((my_drv.transactions.get(0) ! "") == "begin")
+    assert((my_drv.transactions.get(1) ! "") == "commit")
+
+    // SQLite: read_only prevents BEGIN IMMEDIATE
+    let lite_drv = fake()
+    let lite = fake_db(lite_drv)
+    lite.with_tx(fn(tx: sql.Tx) !sql.Error {
+        tx.exec("SELECT 1") !>
+    }, sql.TxOptions { read_only: true, immediate: true }) ! { assert(false) return }
+    assert((lite_drv.transactions.get(0) ! "") == "begin")
+
+    // Automatic nested savepoints via db.with_tx inside db.with_tx
+    let sp_drv = fake()
+    let sp_db = fake_db(sp_drv)
+    sp_db.with_tx(fn(outer: sql.Tx) !sql.Error {
+        outer.exec("INSERT INTO t VALUES (1)") !>
+        // Nested tx that succeeds
+        sp_db.with_tx(fn(inner: sql.Tx) !sql.Error {
+            inner.exec("INSERT INTO t VALUES (2)") !>
+        }) !>
+        // Nested tx that fails -> rolls back only savepoint, outer continues
+        sp_db.with_tx(fn(inner2: sql.Tx) !sql.Error {
+            inner2.exec("INSERT INTO t VALUES (3)") !>
+            throw .constraint("inner fail", "", "")
+        }) _
+        outer.exec("INSERT INTO t VALUES (4)") !>
+    }) ! { println(E.message) assert(false) return }
+    assert(sp_drv.transactions.length == 2)
+    assert((sp_drv.transactions.get(0) ! "") == "begin" && (sp_drv.transactions.get(1) ! "") == "commit")
+    assert(sp_drv.statements.contains("SAVEPOINT sp_1"))
+    assert(sp_drv.statements.contains("RELEASE SAVEPOINT sp_1"))
+    assert(sp_drv.statements.contains("SAVEPOINT sp_2"))
+    assert(sp_drv.statements.contains("ROLLBACK TO SAVEPOINT sp_2"))
+    assert(sp_drv.statements.contains("RELEASE SAVEPOINT sp_2"))
+
+    // Automatic retry on serialization / busy failure (including commit failure)
+    let retry_drv = fake()
+    retry_drv.fail_busy_times = 2
+    retry_drv.fail_code = "40001"
+    let retry_db = fake_db(retry_drv)
+    let attempts: Array[int] = .{}
+    let res = retry_db.with_tx_result[int](fn(tx: sql.Tx) int !sql.Error {
+        attempts.append(1)
+        tx.exec("UPDATE accounts SET balance = balance + 1") !>
+        return attempts.length.to(int)
+    }, sql.TxOptions { max_retries: 3, retry_delay_ms: 1 }) ! { println(E.message) assert(false) return }
+    assert(attempts.length == 3 && res == 3)
+
+    // Retry on COMMIT serialization failure
+    let c_drv = fake()
+    c_drv.fail_commit_times = 1
+    let c_db = fake_db(c_drv)
+    let c_attempts: Array[int] = .{}
+    c_db.with_tx(fn(tx: sql.Tx) !sql.Error {
+        c_attempts.append(1)
+        tx.exec("SELECT 1") !>
+    }, sql.TxOptions { max_retries: 2, retry_delay_ms: 1 }) ! { println(E.message) assert(false) return }
+    assert(c_attempts.length == 2)
+
+    // Non-retryable constraint error does NOT retry
+    let nr_drv = fake()
+    nr_drv.fail_with = "duplicate"
+    let nr_db = fake_db(nr_drv)
+    let nr_attempts: Array[int] = .{}
+    let nr_caught = false
+    nr_db.with_tx(fn(tx: sql.Tx) !sql.Error {
+        nr_attempts.append(1)
+        tx.exec("INSERT INTO u VALUES (1)") !>
+    }, sql.TxOptions { max_retries: 3, retry_delay_ms: 1 }) ! { nr_caught = E is .constraint }
+    assert(nr_caught && nr_attempts.length == 1)
+
+    // is_retryable_error checks
+    assert(sql.is_retryable_error(.busy("locked", "", "")))
+    assert(sql.is_retryable_error(.error("deadlock", "40P01", "")))
+    assert(sql.is_retryable_error(.error("mysql deadlock", "1213", "")))
+    assert(!sql.is_retryable_error(.constraint("dup", "23505", "")))
+}

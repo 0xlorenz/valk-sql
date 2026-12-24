@@ -1,3 +1,5 @@
+use valk.io
+
 // What a Query is building
 value CONFLICT_NONE (0)
 value CONFLICT_UPDATE (1)
@@ -42,6 +44,39 @@ class Assignment {
     }
 }
 
+// A CTE entry (`WITH [RECURSIVE] name AS (...)`)
+class Cte {
+    name: String
+    query: ?Query (null)
+    sql: String ("")
+    named_values: ?Map[Value] (null)
+    recursive: bool (false)
+
+    fn clone() Cte {
+        let q = this.query
+        return Cte {
+            name: this.name
+            query: isset(q) ? q.clone() : null
+            sql: this.sql
+            named_values: copy_named_values(this.named_values)
+            recursive: this.recursive
+        }
+    }
+}
+
+// A compound set operation (`UNION`, `UNION ALL`, `INTERSECT`, `EXCEPT`)
+class CompoundQuery {
+    op: String
+    query: Query
+
+    fn clone() CompoundQuery {
+        return CompoundQuery {
+            op: this.op
+            query: this.query.clone()
+        }
+    }
+}
+
 /// A statement built from its parts, with the values kept apart from the text.
 ///
 /// Values are always bound, never pasted in; `to_sql` writes the placeholders the dialect
@@ -62,24 +97,33 @@ class Assignment {
     db: ?Db (null)
     tx: ?Tx (null)
     table: String ("")
+    from_sub: ?Query (null)
+    from_alias: String ("")
     columns: String ("*")
     is_distinct: bool (false)
+    distinct_on_cols: String ("")
     // Every list is made when the first item arrives, so a query only pays for what it uses
+    ctes: ?Array[Cte] (null)
     joins: ?Array[Join] (null)
     conditions: ?Conditions (null)
     assignments: ?Array[Assignment] (null)
     insert_columns: ?Array[String] (null)
     insert_values: ?Array[Value] (null)
     insert_rows: uint (0)
+    insert_sub: ?Query (null)
     groups: String ("")
     havings: ?Conditions (null)
+    unions: ?Array[CompoundQuery] (null)
     orders: String ("")
     returns: String ("")
     lock_clause: String ("")
+    lock_modifier: String ("")
     conflict_kind: uint (CONFLICT_NONE)
     conflict_ignore: bool (false)
     conflict_columns: ?Array[String] (null)
     conflict_updates: ?Array[String] (null)
+    conflict_where: String ("")
+    conflict_where_values: ?Map[Value] (null)
     row_limit: uint (0)
     has_limit: bool (false)
     row_offset: uint (0)
@@ -106,24 +150,39 @@ class Assignment {
     /// Returns an independent deep copy of this query, so a base filtered query can be reused
     /// across multiple variants without mutating the original.
     + fn clone() Query {
+        let from_sub = this.from_sub
+        let ins_sub = this.insert_sub
         let out = Query {
             kind: this.kind
             db: this.db
             tx: this.tx
             table: this.table
+            from_sub: isset(from_sub) ? from_sub.clone() : null
+            from_alias: this.from_alias
             columns: this.columns
             is_distinct: this.is_distinct
+            distinct_on_cols: this.distinct_on_cols
             insert_rows: this.insert_rows
+            insert_sub: isset(ins_sub) ? ins_sub.clone() : null
             groups: this.groups
             orders: this.orders
             returns: this.returns
             lock_clause: this.lock_clause
+            lock_modifier: this.lock_modifier
             conflict_kind: this.conflict_kind
             conflict_ignore: this.conflict_ignore
+            conflict_where: this.conflict_where
+            conflict_where_values: copy_named_values(this.conflict_where_values)
             row_limit: this.row_limit
             has_limit: this.has_limit
             row_offset: this.row_offset
             problem: this.problem
+        }
+        let ctes = this.ctes
+        if isset(ctes) {
+            let copied = Array[Cte].new(ctes.length)
+            each ctes as c : copied.append(c.clone())
+            out.ctes = copied
         }
         let joins = this.joins
         if isset(joins) {
@@ -149,6 +208,12 @@ class Assignment {
         }
         let havings = this.havings
         if isset(havings) : out.havings = havings.clone()
+        let unions = this.unions
+        if isset(unions) {
+            let copied = Array[CompoundQuery].new(unions.length)
+            each unions as u : copied.append(u.clone())
+            out.unions = copied
+        }
         let conf_cols = this.conflict_columns
         if isset(conf_cols) : out.conflict_columns = copy_strings(conf_cols)
         let conf_upds = this.conflict_updates
@@ -169,15 +234,61 @@ class Assignment {
         return this
     }
 
+    /// Adds a Common Table Expression (`WITH name AS (<subquery>)`).
+    + fn with(name: String, subquery: Query) SELF {
+        this.add_cte(Cte { name: name, query: subquery.clone() })
+        return this
+    }
+    /// Adds a raw Common Table Expression (`WITH name AS (<sql>)`), with optional named values.
+    + fn with_raw(name: String, sql: String, values: ?Map[Value] (null)) SELF {
+        this.add_cte(Cte { name: name, sql: sql, named_values: copy_named_values(values) })
+        return this
+    }
+    /// Adds a recursive Common Table Expression (`WITH RECURSIVE name AS (<subquery>)`).
+    + fn with_recursive(name: String, subquery: Query) SELF {
+        this.add_cte(Cte { name: name, query: subquery.clone(), recursive: true })
+        return this
+    }
+    /// Adds a raw recursive Common Table Expression (`WITH RECURSIVE name AS (<sql>)`).
+    + fn with_recursive_raw(name: String, sql: String, values: ?Map[Value] (null)) SELF {
+        this.add_cte(Cte { name: name, sql: sql, named_values: copy_named_values(values), recursive: true })
+        return this
+    }
+
+    /// Appends additional columns to the `SELECT` projection list.
+    + fn add_select(columns: String) SELF {
+        if columns.length == 0 : return this
+        this.columns = this.columns.length > 0 ? (this.columns + ", " + columns) : columns
+        return this
+    }
+
     /// The table to read from.
     + fn from(table: String) SELF {
         this.table = table
+        this.from_sub = null
+        this.from_alias = ""
+        return this
+    }
+
+    /// Reads from a derived table subquery: `FROM (<subquery>) AS <alias>`.
+    + fn from_subquery(subquery: Query, alias: String) SELF {
+        this.table = ""
+        this.from_sub = subquery.clone()
+        this.from_alias = alias
         return this
     }
 
     /// Emits `SELECT DISTINCT` when enabled (default true).
     + fn distinct(enabled: bool (true)) SELF {
         this.is_distinct = enabled
+        if enabled : this.distinct_on_cols = ""
+        return this
+    }
+
+    /// Emits `SELECT DISTINCT ON (<columns>)` (Postgres).
+    + fn distinct_on(columns: String) SELF {
+        this.distinct_on_cols = columns
+        this.is_distinct = false
         return this
     }
 
@@ -189,10 +300,6 @@ class Assignment {
     }
 
     /// Adds `JOIN <table> ON <condition>`.
-    ///
-    /// ```valk
-    /// query.join_on("posts", "posts.user_id = users.id")
-    /// ```
     + fn join_on(table: String, condition: String, values: ?Map[Value] (null)) SELF {
         this.add_join("JOIN ", table, condition, values)
         return this
@@ -205,6 +312,11 @@ class Assignment {
     /// Adds `RIGHT JOIN <table> ON <condition>`.
     + fn right_join(table: String, condition: String, values: ?Map[Value] (null)) SELF {
         this.add_join("RIGHT JOIN ", table, condition, values)
+        return this
+    }
+    /// Adds `FULL OUTER JOIN <table> ON <condition>`.
+    + fn full_join(table: String, condition: String, values: ?Map[Value] (null)) SELF {
+        this.add_join("FULL OUTER JOIN ", table, condition, values)
         return this
     }
     /// Adds `INNER JOIN <table> ON <condition>`.
@@ -220,31 +332,16 @@ class Assignment {
 
     /// Adds `column = value` with `AND`, or `column <operator> value` with three arguments; see
     /// `Conditions.where` for the operators, null and lists.
-    ///
-    /// ```valk
-    /// query.where("role", "admin")
-    /// query.where("age", ">=", 18)
-    /// query.where("id", ids)              // id IN (...)
-    /// ```
     + fn where(column: String, operator_or_value: ?Value, value: ?Value (not_given())) SELF {
         this.where_conditions().where(column, operator_or_value, value)
         return this
     }
     /// The same, joined with `OR`.
-    ///
-    /// ```valk
-    /// query.where("role", "admin").or_where("score", ">", 100)
-    /// // WHERE (role = ?) OR (score > ?)
-    /// ```
     + fn or_where(column: String, operator_or_value: ?Value, value: ?Value (not_given())) SELF {
         this.where_conditions().or_where(column, operator_or_value, value)
         return this
     }
     /// Adds a condition written in SQL, with `AND`; values go in by name.
-    ///
-    /// ```valk
-    /// query.where_raw("lower(email) = :email", .{ "email" => email })
-    /// ```
     + fn where_raw(condition: String, values: ?Map[Value] (null)) SELF {
         this.where_conditions().where_raw(condition, values)
         return this
@@ -257,21 +354,12 @@ class Assignment {
 
     /// Adds a group of conditions with `AND`, written in brackets, for a query that mixes `AND`
     /// and `OR`.
-    ///
-    /// ```valk
-    /// query.where("active", true)
-    /// query.where_group(fn(w: sql.Conditions) {
-    ///     w.where("role", "admin")
-    ///     w.or_where("score", ">", 100)
-    /// })
-    /// // WHERE (active = ?) AND ((role = ?) OR (score > ?))
-    /// ```
-    + fn where_group(build: fn(Conditions)()) SELF {
+    + fn where_group(build: local fn(Conditions)()) SELF {
         this.where_conditions().group(build)
         return this
     }
     /// Adds a group of conditions with `OR`, written in brackets.
-    + fn or_where_group(build: fn(Conditions)()) SELF {
+    + fn or_where_group(build: local fn(Conditions)()) SELF {
         this.where_conditions().or_group(build)
         return this
     }
@@ -294,6 +382,47 @@ class Assignment {
     /// Adds `column NOT IN (...)` joined with `OR`.
     + fn or_where_not_in(column: String, values: Array[Value]) SELF {
         this.where_conditions().or_where_not_in(column, values)
+        return this
+    }
+
+    /// Adds `column IN (<subquery>)` with `AND`.
+    + fn where_in_subquery(column: String, subquery: Query) SELF {
+        this.where_conditions().where_in_subquery(column, subquery)
+        return this
+    }
+    /// Adds `column IN (<subquery>)` with `OR`.
+    + fn or_where_in_subquery(column: String, subquery: Query) SELF {
+        this.where_conditions().or_where_in_subquery(column, subquery)
+        return this
+    }
+    /// Adds `column NOT IN (<subquery>)` with `AND`.
+    + fn where_not_in_subquery(column: String, subquery: Query) SELF {
+        this.where_conditions().where_not_in_subquery(column, subquery)
+        return this
+    }
+    /// Adds `column NOT IN (<subquery>)` with `OR`.
+    + fn or_where_not_in_subquery(column: String, subquery: Query) SELF {
+        this.where_conditions().or_where_not_in_subquery(column, subquery)
+        return this
+    }
+    /// Adds `EXISTS (<subquery>)` with `AND`.
+    + fn where_exists(subquery: Query) SELF {
+        this.where_conditions().where_exists(subquery)
+        return this
+    }
+    /// Adds `EXISTS (<subquery>)` with `OR`.
+    + fn or_where_exists(subquery: Query) SELF {
+        this.where_conditions().or_where_exists(subquery)
+        return this
+    }
+    /// Adds `NOT EXISTS (<subquery>)` with `AND`.
+    + fn where_not_exists(subquery: Query) SELF {
+        this.where_conditions().where_not_exists(subquery)
+        return this
+    }
+    /// Adds `NOT EXISTS (<subquery>)` with `OR`.
+    + fn or_where_not_exists(subquery: Query) SELF {
+        this.where_conditions().or_where_not_exists(subquery)
         return this
     }
 
@@ -345,10 +474,6 @@ class Assignment {
         return this
     }
     /// Sets a column of an `UPDATE` to an expression, with values by name.
-    ///
-    /// ```valk
-    /// query.set_expression("balance", "balance + :amount", .{ "amount" => 10 })
-    /// ```
     + fn set_expression(column: String, expression: String, values: ?Map[Value] (null)) SELF {
         this.add_assignment(Assignment { column: column, expression: expression, named_values: copy_named_values(values) })
         return this
@@ -385,6 +510,72 @@ class Assignment {
         return this
     }
 
+    /// Adds multiple rows to a bulk `INSERT`. Every row must have the same columns.
+    + fn values_many(rows: Array[Map[Value]]) SELF {
+        each rows as row : this.values(row)
+        return this
+    }
+
+    /// High-performance bulk `INSERT`: specifies column names once and appends positional rows
+    /// without allocating a `Map[Value]` per row.
+    + fn values_rows(columns: Array[String], rows: Array[Array[Value]]) SELF {
+        if columns.length == 0 {
+            this.note("INSERT requires at least one column")
+            return this
+        }
+        if !isset(this.insert_columns) {
+            this.insert_columns = copy_strings(columns)
+        } else {
+            let existing = this.insert_columns ?? Array[String]{}
+            if !same_strings(existing, columns) {
+                this.note("Every row of an insert must have the columns of the first: " + existing.join(", "))
+                return this
+            }
+        }
+        let ins_vals = this.insert_values ?? {
+            let created = Array[Value].new(columns.length * rows.length)
+            this.insert_values = created
+            <- created
+        }
+        each rows as row {
+            if row.length != columns.length {
+                this.note("Insert row has %{row.length} values, expected %{columns.length}")
+                return this
+            }
+            each row as v : ins_vals.append(v)
+            this.insert_rows++
+        }
+        return this
+    }
+
+    /// Builds `INSERT INTO <table> (<columns>) <subquery>`.
+    + fn insert_select(columns: Array[String], subquery: Query) SELF {
+        this.insert_columns = copy_strings(columns)
+        this.insert_sub = subquery.clone()
+        return this
+    }
+
+    /// Combines this `SELECT` with `other` using `UNION`.
+    + fn union(other: Query) SELF {
+        this.add_compound(" UNION ", other)
+        return this
+    }
+    /// Combines this `SELECT` with `other` using `UNION ALL`.
+    + fn union_all(other: Query) SELF {
+        this.add_compound(" UNION ALL ", other)
+        return this
+    }
+    /// Combines this `SELECT` with `other` using `INTERSECT`.
+    + fn intersect(other: Query) SELF {
+        this.add_compound(" INTERSECT ", other)
+        return this
+    }
+    /// Combines this `SELECT` with `other` using `EXCEPT`.
+    + fn except(other: Query) SELF {
+        this.add_compound(" EXCEPT ", other)
+        return this
+    }
+
     /// Adds a `GROUP BY`; a second call adds its columns after the first.
     + fn group_by(columns: String) SELF {
         this.groups = this.groups.length > 0 ? this.groups + ", " + columns : columns
@@ -411,12 +602,12 @@ class Assignment {
         return this
     }
     /// Adds a group of `HAVING` conditions with `AND`, written in brackets.
-    + fn having_group(build: fn(Conditions)()) SELF {
+    + fn having_group(build: local fn(Conditions)()) SELF {
         this.having_conditions().group(build)
         return this
     }
     /// Adds a group of `HAVING` conditions with `OR`, written in brackets.
-    + fn or_having_group(build: fn(Conditions)()) SELF {
+    + fn or_having_group(build: local fn(Conditions)()) SELF {
         this.having_conditions().or_group(build)
         return this
     }
@@ -439,10 +630,6 @@ class Assignment {
     }
 
     /// Takes one page of rows: page 1 is the first `per_page` rows, page 2 the next, and so on.
-    ///
-    /// ```valk
-    /// let rows = db.select().from("posts").order_by("id").page(2, 20).all() ! panic("%{E.message}")
-    /// ```
     + fn page(number: uint, per_page: uint) SELF {
         let page = number > 0 ? number : 1
         this.row_limit = per_page
@@ -469,23 +656,40 @@ class Assignment {
         return this
     }
 
+    /// Appends `SKIP LOCKED` to the row lock clause (defaults to `FOR UPDATE SKIP LOCKED` if
+    /// `for_update` / `for_share` was not called yet).
+    + fn skip_locked() SELF {
+        if this.lock_clause.length == 0 : this.lock_clause = " FOR UPDATE"
+        this.lock_modifier = " SKIP LOCKED"
+        return this
+    }
+
+    /// Appends `NOWAIT` to the row lock clause (defaults to `FOR UPDATE NOWAIT` if
+    /// `for_update` / `for_share` was not called yet).
+    + fn nowait() SELF {
+        if this.lock_clause.length == 0 : this.lock_clause = " FOR UPDATE"
+        this.lock_modifier = " NOWAIT"
+        return this
+    }
+
     /// On a row that clashes with one that is already there, writes the new values over it.
     ///
     /// `columns` are the ones that decide what a clash is, which SQLite and Postgres need (the
     /// columns of the unique index); MySQL finds that out by itself and ignores them.
     /// `update_columns` are the ones to overwrite, and empty means every column of the insert.
-    ///
-    /// ```valk
-    /// db.insert_into("counters")
-    ///     .values(.{ "name" => "visits", "n" => 1 })
-    ///     .on_conflict_update(.{ "name" }, .{ "n" })
-    ///     .run() ! panic("%{E.message}")
-    /// ```
     + fn on_conflict_update(columns: Array[String], update_columns: ?Array[String] (null)) SELF {
         this.conflict_columns = columns
         this.conflict_updates = update_columns
         this.conflict_kind = CONFLICT_UPDATE
         this.conflict_ignore = false
+        return this
+    }
+
+    /// Adds a `WHERE` filter to `ON CONFLICT ... DO UPDATE SET ... WHERE <condition>` (Postgres
+    /// and SQLite). Values go in by name.
+    + fn on_conflict_where(condition: String, values: ?Map[Value] (null)) SELF {
+        this.conflict_where = condition
+        this.conflict_where_values = copy_named_values(values)
         return this
     }
 
@@ -522,116 +726,31 @@ class Assignment {
     + fn to_sql_args(dialect: Dialect (Dialect.sqlite)) (String, Array[Value]) {
         let args = Array[Value]{}
         let out = ByteBuffer.new(128)
-        this.build_into(out, args, dialect)
-        return (out.to_string(), args)
+        this.build_impl(out, args, dialect, false) _
+        return (out.into_string(), args)
     }
 
     /// Buffer-reusing builder: appends the SQL for `dialect` into `out` and appends its bound
     /// values into `args`. Clear `out` and `args` before reusing across calls.
     + fn build_into(out: ByteBuffer, args: Array[Value], dialect: Dialect (Dialect.sqlite)) {
-        let kind = this.kind
-        if kind == QUERY_SELECT {
-            out.write(this.is_distinct ? "SELECT DISTINCT " : "SELECT ")
-            out.write(this.columns)
-            if this.table.length > 0 {
-                out.write(" FROM ")
-                out.write(this.table)
-            }
-            let joins = this.joins
-            if isset(joins) {
-                each joins as join {
-                    out.write_byte(' ')
-                    out.write(join.start)
-                    if join.table.length > 0 {
-                        out.write(join.table)
-                        if join.condition.length > 0 {
-                            out.write(" ON ")
-                            write_raw_fragment(out, args, join.condition, join.named_values, dialect)
-                        }
-                    } else {
-                        write_raw_fragment(out, args, join.condition, join.named_values, dialect)
-                    }
-                }
-            }
-        } else if kind == QUERY_INSERT {
-            let mysql_ignore = dialect == Dialect.mysql && this.conflict_kind == CONFLICT_NOTHING && this.conflict_ignore
-            out.write(mysql_ignore ? "INSERT IGNORE INTO " : "INSERT INTO ")
-            out.write(this.table)
-            out.write(" (")
-            let columns = this.insert_columns ?? Array[String]{}
-            each columns as column, index {
-                if index > 0 : out.write(", ")
-                out.write(column)
-            }
-            out.write(") VALUES ")
-            let values = this.insert_values ?? Array[Value]{}
-            each values as value, index {
-                let at = columns.length > 0 ? index % columns.length : 0
-                if at == 0 {
-                    if index > 0 : out.write("), ")
-                    out.write_byte('(')
-                } else {
-                    out.write(", ")
-                }
-                write_placeholder(out, args, value, dialect)
-            }
-            if values.length > 0 : out.write_byte(')')
-            if this.conflict_kind != CONFLICT_NONE && !mysql_ignore : this.write_conflict(out, dialect)
-        } else if kind == QUERY_UPDATE {
-            out.write("UPDATE ")
-            out.write(this.table)
-            out.write(" SET ")
-            let assignments = this.assignments
-            if isset(assignments) {
-                each assignments as assignment, index {
-                    if index > 0 : out.write(", ")
-                    out.write(assignment.column)
-                    out.write(" = ")
-                    if assignment.expression.length > 0 : write_raw_fragment(out, args, assignment.expression, assignment.named_values, dialect)
-                    else : write_placeholder(out, args, assignment.value, dialect)
-                }
-            }
-        } else {
-            out.write("DELETE FROM ")
-            out.write(this.table)
-        }
+        this.build_impl(out, args, dialect, false) _
+    }
 
-        let conditions = this.conditions
-        if isset(conditions) && conditions.length > 0 {
-            out.write(" WHERE ")
-            conditions.render(out, args, dialect)
-        }
-        if this.groups.length > 0 {
-            out.write(" GROUP BY ")
-            out.write(this.groups)
-        }
-        let havings = this.havings
-        if isset(havings) && havings.length > 0 {
-            out.write(" HAVING ")
-            havings.render(out, args, dialect)
-        }
-        if this.orders.length > 0 {
-            out.write(" ORDER BY ")
-            out.write(this.orders)
-        }
-        if this.has_limit {
-            out.write(" LIMIT ")
-            out.write_uint_ascii(this.row_limit)
-        }
-        if this.row_offset > 0 {
-            // Every one of these databases takes OFFSET after LIMIT, and SQLite and MySQL need a
-            // LIMIT in front of it
-            if !this.has_limit && dialect == Dialect.mysql : out.write(" LIMIT 18446744073709551615")
-            if !this.has_limit && dialect == Dialect.sqlite : out.write(" LIMIT -1")
-            out.write(" OFFSET ")
-            out.write_uint_ascii(this.row_offset)
-        }
-        if kind == QUERY_SELECT && this.lock_clause.length > 0 {
-            out.write(this.lock_clause)
-        }
-        if this.returns.length > 0 {
-            out.write(" RETURNING ")
-            out.write(this.returns)
+    /// Writes the SQL for `dialect` into any `io.Writer`, fast-pathing `ByteBuffer`, and appends
+    /// bound values into `args`. Returns the bytes written.
+    + fn build_into_writer(out: io.Writer, args: Array[Value], dialect: Dialect (Dialect.sqlite)) uint !io.IoError {
+        match out {
+            ByteBuffer as buf => {
+                let before = buf.length
+                this.build_impl(buf, args, dialect, false) _
+                return buf.length - before
+            }
+            default => {
+                let scratch = ByteBuffer.new(128)
+                this.build_impl(scratch, args, dialect, false) _
+                io.write_all(out, scratch.view()) !>
+                return scratch.length
+            }
         }
     }
 
@@ -652,6 +771,24 @@ class Assignment {
         return havings
     }
 
+    fn add_cte(cte: Cte) {
+        let list = this.ctes ?? {
+            let created = Array[Cte]{}
+            this.ctes = created
+            <- created
+        }
+        list.append(cte)
+    }
+
+    fn add_compound(op: String, other: Query) {
+        let list = this.unions ?? {
+            let created = Array[CompoundQuery]{}
+            this.unions = created
+            <- created
+        }
+        list.append(CompoundQuery { op: op, query: other.clone() })
+    }
+
     fn add_join(start: String, table: String, condition: String, values: ?Map[Value]) {
         let joins = this.joins ?? {
             let created = Array[Join]{}
@@ -670,15 +807,53 @@ class Assignment {
         assignments.append(assignment)
     }
 
-    // Checked single-pass build: throws `.syntax` if any raw fragment has a missing placeholder
-    fn build_checked(dialect: Dialect) (String, Array[Value]) !Error {
-        let args = Array[Value]{}
-        let out = ByteBuffer.new(128)
+    // Single unified builder used by `build_into`, `to_sql_args`, `build_into_writer`, and `build_checked`
+    fn build_impl(out: ByteBuffer, args: Array[Value], dialect: Dialect, checked: bool) !Error {
+        // CTEs (`WITH [RECURSIVE] ...`)
+        let ctes = this.ctes
+        if isset(ctes) && ctes.length > 0 {
+            let any_recursive = false
+            each ctes as cte {
+                if cte.recursive {
+                    any_recursive = true
+                    break
+                }
+            }
+            out.write(any_recursive ? "WITH RECURSIVE " : "WITH ")
+            each ctes as cte, index {
+                if index > 0 : out.write(", ")
+                out.write(cte.name)
+                out.write(" AS (")
+                let q = cte.query
+                if isset(q) {
+                    q.build_impl(out, args, dialect, checked) !>
+                } else if checked {
+                    named_into(cte.sql, cte.named_values, out, args, dialect) !>
+                } else {
+                    write_raw_fragment(out, args, cte.sql, cte.named_values, dialect)
+                }
+                out.write_byte(')')
+            }
+            out.write_byte(' ')
+        }
+
         let kind = this.kind
         if kind == QUERY_SELECT {
-            out.write(this.is_distinct ? "SELECT DISTINCT " : "SELECT ")
+            if this.distinct_on_cols.length > 0 {
+                out.write("SELECT DISTINCT ON (")
+                out.write(this.distinct_on_cols)
+                out.write(") ")
+            } else {
+                out.write(this.is_distinct ? "SELECT DISTINCT " : "SELECT ")
+            }
             out.write(this.columns)
-            if this.table.length > 0 {
+            let from_sub = this.from_sub
+            if isset(from_sub) {
+                out.write(" FROM (")
+                from_sub.build_impl(out, args, dialect, checked) !>
+                out.write(") AS ")
+                out.write(this.from_alias)
+            } else if this.table.length > 0 {
                 out.write(" FROM ")
                 out.write(this.table)
             }
@@ -691,10 +866,12 @@ class Assignment {
                         out.write(join.table)
                         if join.condition.length > 0 {
                             out.write(" ON ")
-                            named_into(join.condition, join.named_values, out, args, dialect) !>
+                            if checked : named_into(join.condition, join.named_values, out, args, dialect) !>
+                            else : write_raw_fragment(out, args, join.condition, join.named_values, dialect)
                         }
                     } else {
-                        named_into(join.condition, join.named_values, out, args, dialect) !>
+                        if checked : named_into(join.condition, join.named_values, out, args, dialect) !>
+                        else : write_raw_fragment(out, args, join.condition, join.named_values, dialect)
                     }
                 }
             }
@@ -702,26 +879,35 @@ class Assignment {
             let mysql_ignore = dialect == Dialect.mysql && this.conflict_kind == CONFLICT_NOTHING && this.conflict_ignore
             out.write(mysql_ignore ? "INSERT IGNORE INTO " : "INSERT INTO ")
             out.write(this.table)
-            out.write(" (")
             let columns = this.insert_columns ?? Array[String]{}
-            each columns as column, index {
-                if index > 0 : out.write(", ")
-                out.write(column)
-            }
-            out.write(") VALUES ")
-            let values = this.insert_values ?? Array[Value]{}
-            each values as value, index {
-                let at = columns.length > 0 ? index % columns.length : 0
-                if at == 0 {
-                    if index > 0 : out.write("), ")
-                    out.write_byte('(')
-                } else {
-                    out.write(", ")
+            if columns.length > 0 {
+                out.write(" (")
+                each columns as column, index {
+                    if index > 0 : out.write(", ")
+                    out.write(column)
                 }
-                write_placeholder(out, args, value, dialect)
+                out.write_byte(')')
             }
-            if values.length > 0 : out.write_byte(')')
-            if this.conflict_kind != CONFLICT_NONE && !mysql_ignore : this.write_conflict(out, dialect)
+            let ins_sub = this.insert_sub
+            if isset(ins_sub) {
+                out.write_byte(' ')
+                ins_sub.build_impl(out, args, dialect, checked) !>
+            } else {
+                out.write(" VALUES ")
+                let values = this.insert_values ?? Array[Value]{}
+                each values as value, index {
+                    let at = columns.length > 0 ? index % columns.length : 0
+                    if at == 0 {
+                        if index > 0 : out.write("), ")
+                        out.write_byte('(')
+                    } else {
+                        out.write(", ")
+                    }
+                    write_placeholder(out, args, value, dialect)
+                }
+                if values.length > 0 : out.write_byte(')')
+            }
+            if this.conflict_kind != CONFLICT_NONE && !mysql_ignore : this.write_conflict(out, args, dialect, checked) !>
         } else if kind == QUERY_UPDATE {
             out.write("UPDATE ")
             out.write(this.table)
@@ -732,8 +918,12 @@ class Assignment {
                     if index > 0 : out.write(", ")
                     out.write(assignment.column)
                     out.write(" = ")
-                    if assignment.expression.length > 0 : named_into(assignment.expression, assignment.named_values, out, args, dialect) !>
-                    else : write_placeholder(out, args, assignment.value, dialect)
+                    if assignment.expression.length > 0 {
+                        if checked : named_into(assignment.expression, assignment.named_values, out, args, dialect) !>
+                        else : write_raw_fragment(out, args, assignment.expression, assignment.named_values, dialect)
+                    } else {
+                        write_placeholder(out, args, assignment.value, dialect)
+                    }
                 }
             }
         } else {
@@ -744,7 +934,7 @@ class Assignment {
         let conditions = this.conditions
         if isset(conditions) && conditions.length > 0 {
             out.write(" WHERE ")
-            conditions.render_checked(out, args, dialect) !>
+            conditions.render_impl(out, args, dialect, checked) !>
         }
         if this.groups.length > 0 {
             out.write(" GROUP BY ")
@@ -753,8 +943,18 @@ class Assignment {
         let havings = this.havings
         if isset(havings) && havings.length > 0 {
             out.write(" HAVING ")
-            havings.render_checked(out, args, dialect) !>
+            havings.render_impl(out, args, dialect, checked) !>
         }
+
+        // Compound set operations (UNION / UNION ALL / INTERSECT / EXCEPT)
+        let unions = this.unions
+        if isset(unions) && unions.length > 0 {
+            each unions as item {
+                out.write(item.op)
+                item.query.build_impl(out, args, dialect, checked) !>
+            }
+        }
+
         if this.orders.length > 0 {
             out.write(" ORDER BY ")
             out.write(this.orders)
@@ -764,6 +964,8 @@ class Assignment {
             out.write_uint_ascii(this.row_limit)
         }
         if this.row_offset > 0 {
+            // Every one of these databases takes OFFSET after LIMIT, and SQLite and MySQL need a
+            // LIMIT in front of it
             if !this.has_limit && dialect == Dialect.mysql : out.write(" LIMIT 18446744073709551615")
             if !this.has_limit && dialect == Dialect.sqlite : out.write(" LIMIT -1")
             out.write(" OFFSET ")
@@ -771,12 +973,20 @@ class Assignment {
         }
         if kind == QUERY_SELECT && this.lock_clause.length > 0 {
             out.write(this.lock_clause)
+            if this.lock_modifier.length > 0 : out.write(this.lock_modifier)
         }
         if this.returns.length > 0 {
             out.write(" RETURNING ")
             out.write(this.returns)
         }
-        return (out.to_string(), args)
+    }
+
+    // Checked single-pass build: throws `.syntax` if any raw fragment has a missing placeholder
+    fn build_checked(dialect: Dialect) (String, Array[Value]) !Error {
+        let args = Array[Value]{}
+        let out = ByteBuffer.new(128)
+        this.build_impl(out, args, dialect, true) !>
+        return (out.into_string(), args)
     }
 
     fn note(problem: String) {
@@ -795,6 +1005,15 @@ class Assignment {
                 if !is_column_name(assignment.column) : return column_problem(assignment.column)
             }
         }
+        let ctes = this.ctes
+        if problem.length == 0 && isset(ctes) {
+            each ctes as cte {
+                if !is_column_name(cte.name) : return column_problem(cte.name)
+            }
+        }
+        if problem.length == 0 && isset(this.from_sub) && !is_column_name(this.from_alias) {
+            return column_problem(this.from_alias)
+        }
         return problem
     }
 
@@ -805,7 +1024,7 @@ class Assignment {
             if this.kind == QUERY_INSERT {
                 let ins_cols = this.insert_columns
                 if this.table.length == 0 : problem = "INSERT requires a table name"
-                else if this.insert_rows == 0 || !isset(ins_cols) || ins_cols.length == 0 : problem = "INSERT requires at least one row of values"
+                else if !isset(this.insert_sub) && (this.insert_rows == 0 || !isset(ins_cols) || ins_cols.length == 0) : problem = "INSERT requires at least one row of values"
             } else if this.kind == QUERY_UPDATE {
                 let assigns = this.assignments
                 if this.table.length == 0 : problem = "UPDATE requires a table name"
@@ -820,6 +1039,25 @@ class Assignment {
         let havings = this.havings
         if problem.length == 0 && isset(havings) : problem = havings.problem
         if problem.length > 0 : throw .syntax(problem, "", "")
+
+        // Recursively validate attached subqueries, CTEs, and compound queries
+        let ctes = this.ctes
+        if isset(ctes) {
+            each ctes as cte {
+                let q = cte.query
+                if isset(q) : q.check() !>
+            }
+        }
+        let from_sub = this.from_sub
+        if isset(from_sub) : from_sub.check() !>
+        let ins_sub = this.insert_sub
+        if isset(ins_sub) : ins_sub.check() !>
+        if isset(conditions) : conditions.check_subqueries() !>
+        if isset(havings) : havings.check_subqueries() !>
+        let unions = this.unions
+        if isset(unions) {
+            each unions as u : u.query.check() !>
+        }
     }
 
     /// Runs the statement and returns how many rows it changed.
@@ -842,7 +1080,7 @@ class Assignment {
         return read_all(rows) !>
     }
     /// Streams rows one at a time, reusing one row map, stopping early when `handler` returns false.
-    + fn each_row(handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row(handler: local fn(Map[Value])(bool !Error)) uint !Error {
         let rows = this.query() !>
         return walk_rows(rows, handler) !>
     }
@@ -867,6 +1105,22 @@ class Assignment {
         return first_value(this.one() !>)
     }
 
+    /// Runs the statement and scans the first column of the first row directly into scalar `T`.
+    + fn scalar[T](bool_columns: ?Array[String] (null)) T !Error {
+        this.check() !>
+        let db = this.database() !>
+        let limit = this.row_limit
+        let has_limit = this.has_limit
+        defer {
+            this.row_limit = limit
+            this.has_limit = has_limit
+        }
+        if this.kind == QUERY_SELECT && (!has_limit || limit > 1) : this.limit(1)
+        let statement, args = this.build_checked(db.dialect) !>
+        let rows = db.driver.query(statement, args) !>
+        return scan_scalar[T](rows, bool_columns) !>
+    }
+
     /// Runs the statement and streams every row directly into `T`, reusing one row map.
     + fn all_to[T](bool_columns: ?Array[String] (null)) Array[T] !Error {
         let rows = this.query() !>
@@ -885,12 +1139,12 @@ class Assignment {
         if this.kind == QUERY_SELECT && (!has_limit || limit > 1) : this.limit(1)
         let statement, args = this.build_checked(db.dialect) !>
         let rows = db.driver.query(statement, args) !>
-        return scan_one[T](rows, bool_columns) !>
+        return scan_optional[T](rows, bool_columns) !>
     }
     /// Streams rows one at a time directly into `T`, stopping early when `handler` returns false.
-    + fn each_to[T](handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_to[T](handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         let rows = this.query() !>
-        return scan_each[T](rows, bool_columns, handler) !>
+        return each_row[T](rows, handler, bool_columns) !>
     }
 
     /// Returns whether at least one row matches this query, using a fast `SELECT 1 ... LIMIT 1`.
@@ -899,25 +1153,42 @@ class Assignment {
         let db = this.database() !>
         let columns = this.columns
         let is_distinct = this.is_distinct
+        let distinct_on_cols = this.distinct_on_cols
         let limit = this.row_limit
         let has_limit = this.has_limit
         let offset = this.row_offset
         let orders = this.orders
         let lock_clause = this.lock_clause
+        let lock_modifier = this.lock_modifier
         defer {
             this.columns = columns
             this.is_distinct = is_distinct
+            this.distinct_on_cols = distinct_on_cols
             this.row_limit = limit
             this.has_limit = has_limit
             this.row_offset = offset
             this.orders = orders
             this.lock_clause = lock_clause
+            this.lock_modifier = lock_modifier
         }
-        this.columns = "1"
-        this.is_distinct = false
+        let has_unions = isset(this.unions) && (this.unions ?? Array[CompoundQuery]{}).length > 0
         this.orders = ""
         this.row_offset = 0
         this.lock_clause = ""
+        this.lock_modifier = ""
+        if has_unions {
+            this.has_limit = false
+            let statement, args = this.build_checked(db.dialect) !>
+            statement = "SELECT 1 FROM (" + statement + ") AS sub LIMIT 1"
+            let rows = db.driver.query(statement, args) !>
+            let row: Map[Value] = .{}
+            let found = rows.next(row) ! { rows.close() throw E }
+            rows.close()
+            return found
+        }
+        this.columns = "1"
+        this.is_distinct = false
+        this.distinct_on_cols = ""
         this.limit(1)
         let statement, args = this.build_checked(db.dialect) !>
         let rows = db.driver.query(statement, args) !>
@@ -936,28 +1207,33 @@ class Assignment {
         let db = this.database() !>
         let columns = this.columns
         let is_distinct = this.is_distinct
+        let distinct_on_cols = this.distinct_on_cols
         let limit = this.row_limit
         let has_limit = this.has_limit
         let offset = this.row_offset
         let orders = this.orders
         let lock_clause = this.lock_clause
+        let lock_modifier = this.lock_modifier
         defer {
             this.columns = columns
             this.is_distinct = is_distinct
+            this.distinct_on_cols = distinct_on_cols
             this.row_limit = limit
             this.has_limit = has_limit
             this.row_offset = offset
             this.orders = orders
             this.lock_clause = lock_clause
+            this.lock_modifier = lock_modifier
         }
-        // A grouped or DISTINCT query answers a row per group or distinct value, so those are
-        // what is counted
-        let grouped = this.groups.length > 0 || is_distinct || starts_with_distinct(columns)
+        // A grouped, DISTINCT, or compound query answers a row per group/distinct/union row
+        let has_unions = isset(this.unions) && (this.unions ?? Array[CompoundQuery]{}).length > 0
+        let grouped = this.groups.length > 0 || is_distinct || distinct_on_cols.length > 0 || has_unions || starts_with_distinct(columns)
         if !grouped : this.columns = "count(" + expression + ") AS n"
         this.has_limit = false
         this.row_offset = 0
         this.orders = ""
         this.lock_clause = ""
+        this.lock_modifier = ""
         let statement, args = this.build_checked(db.dialect) !>
         if grouped : statement = "SELECT count(" + expression + ") AS n FROM (" + statement + ") AS counted"
 
@@ -971,7 +1247,7 @@ class Assignment {
     }
 
     // `ON CONFLICT` for SQLite and Postgres, `ON DUPLICATE KEY` for MySQL
-    fn write_conflict(out: ByteBuffer, dialect: Dialect) {
+    fn write_conflict(out: ByteBuffer, args: Array[Value], dialect: Dialect, checked: bool) !Error {
         let columns = this.insert_columns ?? Array[String]{}
         let chosen = this.conflict_updates
         let updates = isset(chosen) && chosen.length > 0 ? chosen : columns
@@ -1017,6 +1293,11 @@ class Assignment {
             out.write(column)
             out.write(" = excluded.")
             out.write(column)
+        }
+        if this.conflict_where.length > 0 {
+            out.write(" WHERE ")
+            if checked : named_into(this.conflict_where, this.conflict_where_values, out, args, dialect) !>
+            else : write_raw_fragment(out, args, this.conflict_where, this.conflict_where_values, dialect)
         }
     }
 

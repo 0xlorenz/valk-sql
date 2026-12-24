@@ -7,6 +7,28 @@ class PoolEntry {
     idle_since_us: uint (0)
 }
 
+class PoolWaiter {
+    waker: sync.Waker
+    cancelled: bool (false)
+}
+
+/// Snapshot of a `Pool`'s live state and cumulative counters.
++ struct PoolStats {
+    + max_connections: uint (0)
+    + open: uint (0)
+    + in_use: uint (0)
+    + idle: uint (0)
+    + waiters: uint (0)
+    + wait_count: uint (0)
+    + wait_duration_us: uint (0)
+    + timeouts: uint (0)
+    + max_idle_closed: uint (0)
+    + max_idle_time_closed: uint (0)
+    + max_lifetime_closed: uint (0)
+    + ping_failed_closed: uint (0)
+    + discarded: uint (0)
+}
+
 /// A set of connections that are opened once and handed out as they are needed.
 ///
 /// A pool belongs to one thread, like the connections in it: a server that answers requests on
@@ -46,7 +68,16 @@ class PoolEntry {
     + max_lifetime_ms: uint (0)
     idle: Array[PoolEntry] (.{})
     active: Array[PoolEntry] (.{})
-    waiters: Array[sync.Waker] (.{})
+    waiters: Deque[PoolWaiter] (Deque[PoolWaiter].new())
+    active_waiters: uint (0)
+    stat_wait_count: uint (0)
+    stat_wait_duration_us: uint (0)
+    stat_timeouts: uint (0)
+    stat_max_idle_closed: uint (0)
+    stat_max_idle_time_closed: uint (0)
+    stat_max_lifetime_closed: uint (0)
+    stat_ping_failed_closed: uint (0)
+    stat_discarded: uint (0)
     /// How many connections the pool has: idle plus handed out.
     ~ size: uint (0)
     /// How many connections are handed out at this moment.
@@ -59,6 +90,25 @@ class PoolEntry {
         return this.idle.length
     }
 
+    /// Returns a snapshot of the pool's current state and cumulative counters.
+    + fn stats() PoolStats {
+        return PoolStats {
+            max_connections: this.max_connections
+            open: this.size
+            in_use: this.in_use
+            idle: this.idle.length
+            waiters: this.active_waiters
+            wait_count: this.stat_wait_count
+            wait_duration_us: this.stat_wait_duration_us
+            timeouts: this.stat_timeouts
+            max_idle_closed: this.stat_max_idle_closed
+            max_idle_time_closed: this.stat_max_idle_time_closed
+            max_lifetime_closed: this.stat_max_lifetime_closed
+            ping_failed_closed: this.stat_ping_failed_closed
+            discarded: this.stat_discarded
+        }
+    }
+
     /// Creates a pool. No connection is opened until the first `get`.
     + static fn new(open: fn()(Db !Error), max_connections: uint (8), max_idle: uint (4)) Pool {
         return Pool {
@@ -68,12 +118,59 @@ class PoolEntry {
         }
     }
 
+    /// Eagerly opens up to `count` idle connections (capped by `max_idle` and `max_connections`).
+    + fn warm(count: uint) !Error {
+        if this.closed : throw .closed("This pool is closed", "", "")
+        let target = count
+        if target > this.max_idle : target = this.max_idle
+        if this.max_connections > 0 && target > this.max_connections : target = this.max_connections
+        while this.idle.length < target && (this.max_connections == 0 || this.size < this.max_connections) {
+            this.size++
+            let db = this.open() ! {
+                this.drop()
+                this.wake_one()
+                throw E
+            }
+            if this.closed {
+                db.close()
+                this.drop()
+                throw .closed("This pool is closed", "", "")
+            }
+            let now = time.mono_us()
+            this.idle.append(PoolEntry { db: db, created_us: now, idle_since_us: now })
+        }
+    }
+
+    /// Proactively closes idle connections past `max_idle_ms` or `max_lifetime_ms`.
+    /// Returns how many connections were closed.
+    + fn evict_expired() uint {
+        if this.idle.length == 0 || (this.max_idle_ms == 0 && this.max_lifetime_ms == 0) : return 0
+        let now = time.mono_us()
+        let kept = Array[PoolEntry].new(this.idle.length)
+        let evicted: uint = 0
+        each this.idle as entry {
+            let reason = this.expiry_reason(entry, now)
+            if reason != 0 {
+                entry.db.close()
+                this.drop()
+                if reason == 1 : this.stat_max_lifetime_closed++
+                else : this.stat_max_idle_time_closed++
+                evicted++
+            } else {
+                kept.append(entry)
+            }
+        }
+        this.idle = kept
+        if evicted > 0 : this.wake_all()
+        return evicted
+    }
+
     /// Takes a connection out of the pool, opening one when none is idle.
     ///
     /// Waits when the pool is at `max_connections` and every connection is handed out, and
     /// throws `timeout` when none comes back in time, or `closed` if the pool has been closed.
-    /// Give it back with `put` (or `discard` if the connection broke), or use `with` for
-    /// automatic lifecycle handling.
+    /// Give it back with `put` (or `discard` if the connection broke), or use `with` / `with_conn`
+    /// for automatic lifecycle handling.
     + fn get() Db !Error {
         if this.closed : throw .closed("This pool is closed", "", "")
         let deadline: uint = 0
@@ -83,13 +180,23 @@ class PoolEntry {
             let now = time.mono_us()
             deadline = now > uint.$max - timeout_us ? uint.$max : now + timeout_us
         }
+        let waited = false
         while true {
             if this.closed : throw .closed("This pool is closed", "", "")
             while this.idle.length > 0 {
                 let entry = this.idle.pop_last() ! break
-                if this.is_expired(entry) || (this.check_on_get && !entry.db.ping()) {
+                let reason = this.expiry_reason(entry, time.mono_us())
+                if reason != 0 {
                     entry.db.close()
                     this.drop()
+                    if reason == 1 : this.stat_max_lifetime_closed++
+                    else : this.stat_max_idle_time_closed++
+                    continue
+                }
+                if this.check_on_get && !entry.db.ping() {
+                    entry.db.close()
+                    this.drop()
+                    this.stat_ping_failed_closed++
                     continue
                 }
                 this.active.append(entry)
@@ -120,6 +227,7 @@ class PoolEntry {
             if deadline > 0 {
                 let now = time.mono_us()
                 if now >= deadline {
+                    this.stat_timeouts++
                     throw .timeout("No connection came back within %{this.wait_timeout_ms}ms", "", "")
                 }
                 let rem_us = deadline - now
@@ -127,13 +235,28 @@ class PoolEntry {
                 if wait_ms == 0 : wait_ms = 1
             }
 
+            if !waited {
+                this.stat_wait_count++
+                waited = true
+            }
+            let wait_start = time.mono_us()
             let waker = sync.Waker.new() ! {
                 time.sleep_ms(1)
+                let elapsed = time.mono_us()
+                if elapsed > wait_start : this.stat_wait_duration_us += elapsed - wait_start
                 continue
             }
-            this.waiters.append(waker)
+            let node = PoolWaiter { waker: waker }
+            this.waiters.push_back(node)
+            this.active_waiters++
             waker.wait(wait_ms)
-            this.remove_waiter(waker)
+            if !node.cancelled {
+                node.cancelled = true
+                if this.active_waiters > 0 : this.active_waiters--
+            }
+            this.trim_cancelled_waiters()
+            let wait_end = time.mono_us()
+            if wait_end > wait_start : this.stat_wait_duration_us += wait_end - wait_start
         }
     }
 
@@ -142,14 +265,19 @@ class PoolEntry {
     + fn put(db: Db) {
         let entry = this.take_active(db) ?? return
         if this.in_use > 0 : this.in_use--
-        let lifetime_over = this.max_lifetime_ms > 0 && pool_expired(entry.created_us, time.mono_us(), this.max_lifetime_ms)
+        let now = time.mono_us()
+        let lifetime_over = this.max_lifetime_ms > 0 && pool_expired(entry.created_us, now, this.max_lifetime_ms)
         if this.closed || lifetime_over || this.idle.length >= this.max_idle {
             db.close()
             this.drop()
+            if !this.closed {
+                if lifetime_over : this.stat_max_lifetime_closed++
+                else : this.stat_max_idle_closed++
+            }
             this.wake_one()
             return
         }
-        entry.idle_since_us = time.mono_us()
+        entry.idle_since_us = now
         this.idle.append(entry)
         this.wake_one()
     }
@@ -161,13 +289,14 @@ class PoolEntry {
         if this.in_use > 0 : this.in_use--
         entry.db.close()
         this.drop()
+        this.stat_discarded++
         this.wake_one()
     }
 
     /// Borrows a connection for `work` and returns it automatically when `work` finishes.
     /// If `work` throws `.closed` or `.connect`, the broken connection is discarded instead of
     /// returned to the idle list.
-    + fn with(work: fn(Db)(!Error)) !Error {
+    + fn with(work: local fn(Db)(!Error)) !Error {
         let db = this.get() !>
         work(db) ! {
             if E is .closed || E is .connect : this.discard(db)
@@ -175,6 +304,47 @@ class PoolEntry {
             throw E
         }
         this.put(db)
+    }
+
+    /// Alias of `with`: borrows a connection for `work` and automatically returns or discards it.
+    + fn with_conn(work: local fn(Db)(!Error)) !Error {
+        this.with(work) !>
+    }
+
+    /// Like `with`, returning the value produced by `work`.
+    + fn with_result[T](work: local fn(Db)(T !Error)) T !Error {
+        let db = this.get() !>
+        let out = work(db) ! {
+            if E is .closed || E is .connect : this.discard(db)
+            else : this.put(db)
+            throw E
+        }
+        this.put(db)
+        return out
+    }
+
+    /// Borrows a connection and runs `work` inside a transaction with optional `TxOptions`
+    /// (isolation level, read-only, retries). Discards broken connections on `.closed`/`.connect`.
+    + fn with_tx(work: local fn(Tx)(!Error), options: ?TxOptions (null)) !Error {
+        let db = this.get() !>
+        db.with_tx(work, options) ! {
+            if E is .closed || E is .connect : this.discard(db)
+            else : this.put(db)
+            throw E
+        }
+        this.put(db)
+    }
+
+    /// Like `with_tx`, returning the value produced by `work`.
+    + fn with_tx_result[T](work: local fn(Tx)(T !Error), options: ?TxOptions (null)) T !Error {
+        let db = this.get() !>
+        let out = db.with_tx_result[T](work, options) ! {
+            if E is .closed || E is .connect : this.discard(db)
+            else : this.put(db)
+            throw E
+        }
+        this.put(db)
+        return out
     }
 
     /// Closes every idle connection. Connections that are handed out are left alone.
@@ -199,12 +369,11 @@ class PoolEntry {
         this.wake_all()
     }
 
-    fn is_expired(entry: PoolEntry) bool {
-        if this.max_idle_ms == 0 && this.max_lifetime_ms == 0 : return false
-        let now = time.mono_us()
-        if this.max_lifetime_ms > 0 && pool_expired(entry.created_us, now, this.max_lifetime_ms) : return true
-        if this.max_idle_ms > 0 && pool_expired(entry.idle_since_us, now, this.max_idle_ms) : return true
-        return false
+    // 0 = fresh, 1 = lifetime expired, 2 = idle expired
+    fn expiry_reason(entry: PoolEntry, now: uint) u8 {
+        if this.max_lifetime_ms > 0 && pool_expired(entry.created_us, now, this.max_lifetime_ms) : return 1
+        if this.max_idle_ms > 0 && pool_expired(entry.idle_since_us, now, this.max_idle_ms) : return 2
+        return 0
     }
 
     fn take_active(db: Db) ?PoolEntry {
@@ -221,29 +390,33 @@ class PoolEntry {
         return null
     }
 
-    fn remove_waiter(target: sync.Waker) {
-        let list = this.waiters
-        let i: uint = 0
-        while i < list.length {
-            let w = list.get(i) ! break
-            if w == target {
-                list.remove(i)
-                return
-            }
-            i++
+    fn trim_cancelled_waiters() {
+        while this.waiters.length > 0 {
+            let front = this.waiters.peek_front() ! break
+            if !front.cancelled : break
+            this.waiters.pop_front() _
         }
     }
 
     fn wake_one() {
-        if this.waiters.length == 0 : return
-        let w = this.waiters.get(0) ! return
-        this.waiters.remove(0)
-        w.wake()
+        while this.waiters.length > 0 {
+            let node = this.waiters.pop_front() ! return
+            if node.cancelled : continue
+            node.cancelled = true
+            if this.active_waiters > 0 : this.active_waiters--
+            node.waker.wake()
+            return
+        }
     }
 
     fn wake_all() {
-        each this.waiters as w : w.wake()
-        this.waiters.clear()
+        while this.waiters.length > 0 {
+            let node = this.waiters.pop_front() ! break
+            if node.cancelled : continue
+            node.cancelled = true
+            if this.active_waiters > 0 : this.active_waiters--
+            node.waker.wake()
+        }
     }
 
     fn drop() {

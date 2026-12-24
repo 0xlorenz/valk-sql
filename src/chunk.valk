@@ -15,7 +15,7 @@ extend Db {
     ///     return true
     /// }) ! panic("%{E.message}")
     /// ```
-    + fn each_row(statement: String, values: ?Map[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row(statement: String, values: ?Map[Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
         let rows = this.query(statement, values) !>
         return walk_rows(rows, handler) !>
     }
@@ -39,7 +39,7 @@ extend Query {
     ///     return true
     /// }) ! panic("%{E.message}")
     /// ```
-    + fn chunk(size: uint, handler: fn(Array[Map[Value]])(bool !Error)) uint !Error {
+    + fn chunk(size: uint, handler: local fn(Array[Map[Value]])(bool !Error)) uint !Error {
         if size == 0 : throw .error("A chunk of 0 rows would never end", "", "")
         this.check() !>
         let db = this.database() !>
@@ -88,7 +88,7 @@ extend Query {
     ///     return true
     /// }) ! panic("%{E.message}")
     /// ```
-    + fn chunk_by_id(column: String, size: uint, handler: fn(Array[Map[Value]])(bool !Error)) uint !Error {
+    + fn chunk_by_id(column: String, size: uint, handler: local fn(Array[Map[Value]])(bool !Error)) uint !Error {
         if size == 0 : throw .error("A chunk of 0 rows would never end", "", "")
         this.check() !>
         let db = this.database() !>

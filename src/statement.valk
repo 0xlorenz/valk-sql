@@ -1,8 +1,8 @@
 /// A statement whose placeholders were read once, made by `Db.prepare`, to run many times with
 /// other values.
 ///
-/// Running it skips the scan for `:name` placeholders and hands the driver the same text every
-/// time, which the SQLite and Postgres drivers keep prepared on their connection.
+/// Running it skips the scan for `:name` / `@name` placeholders and hands the driver the same
+/// text every time, which the SQLite and Postgres drivers keep prepared on their connection.
 ///
 /// ```valk
 /// let insert = db.prepare("INSERT INTO users (name, age) VALUES (:name, :age)") ! panic("%{E.message}")
@@ -13,7 +13,7 @@
 + class Statement {
     /// The database the statement runs on.
     + db: Db
-    /// The statement as it was given, with its `:name` placeholders.
+    /// The statement as it was given, with its named placeholders.
     ~+ sql: String
     // The text for the driver, and per placeholder the name its value comes from
     text: String
@@ -51,8 +51,14 @@
         return first_value(this.one(values) !>)
     }
 
+    /// Runs the statement and scans the first column of the first row directly into scalar `T`.
+    + fn scalar[T](values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) T !Error {
+        let rows = this.query(values) !>
+        return scan_scalar[T](rows, bool_columns) !>
+    }
+
     /// Streams rows one at a time, reusing one row map, stopping early when `handler` returns false.
-    + fn each_row(values: ?Map[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row(values: ?Map[Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
         let rows = this.query(values) !>
         return walk_rows(rows, handler) !>
     }
@@ -66,13 +72,13 @@
     /// Runs the statement and scans its first row into `T`, or null when there is none.
     + fn one_to[T](values: ?Map[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
         let rows = this.query(values) !>
-        return scan_one[T](rows, bool_columns) !>
+        return scan_optional[T](rows, bool_columns) !>
     }
 
     /// Streams rows one at a time directly into `T`, stopping early when `handler` returns false.
-    + fn each_to[T](values: ?Map[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_to[T](values: ?Map[Value], handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         let rows = this.query(values) !>
-        return scan_each[T](rows, bool_columns, handler) !>
+        return each_row[T](rows, handler, bool_columns) !>
     }
 
     /// High-performance fast path: runs the statement with positional `args` in placeholder order,
@@ -107,8 +113,14 @@
         return first_value(this.one_args(args) !>)
     }
 
+    /// High-performance fast path: scans the first column of the first row into scalar `T`.
+    + fn scalar_args[T](args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) T !Error {
+        let rows = this.query_args(args) !>
+        return scan_scalar[T](rows, bool_columns) !>
+    }
+
     /// High-performance fast path: streams rows of the statement with positional `args`.
-    + fn each_row_args(args: ?Array[Value], handler: fn(Map[Value])(bool !Error)) uint !Error {
+    + fn each_row_args(args: ?Array[Value], handler: local fn(Map[Value])(bool !Error)) uint !Error {
         let rows = this.query_args(args) !>
         return walk_rows(rows, handler) !>
     }
@@ -122,13 +134,13 @@
     /// High-performance fast path: runs the statement with positional `args` and scans the first row into `T`.
     + fn one_args_to[T](args: ?Array[Value] (null), bool_columns: ?Array[String] (null)) ?T !Error {
         let rows = this.query_args(args) !>
-        return scan_one[T](rows, bool_columns) !>
+        return scan_optional[T](rows, bool_columns) !>
     }
 
     /// High-performance fast path: streams rows with positional `args` into `T`.
-    + fn each_args_to[T](args: ?Array[Value], handler: fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
+    + fn each_args_to[T](args: ?Array[Value], handler: local fn(T)(bool !Error), bool_columns: ?Array[String] (null)) uint !Error {
         let rows = this.query_args(args) !>
-        return scan_each[T](rows, bool_columns, handler) !>
+        return each_row[T](rows, handler, bool_columns) !>
     }
 
     /// Executes the statement once per parameter map in `rows`, reusing a single argument buffer
@@ -210,7 +222,7 @@ fn prepare_statement(db: Db, statement: String) Statement !Error {
     return Statement { db: db, sql: statement, text: text, names: names }
 }
 
-fn walk_rows(rows: Rows, handler: fn(Map[Value])(bool !Error)) uint !Error {
+fn walk_rows(rows: Rows, handler: local fn(Map[Value])(bool !Error)) uint !Error {
     let row: Map[Value] = .{}
     let seen: uint = 0
     while true {

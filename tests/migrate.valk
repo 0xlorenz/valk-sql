@@ -183,3 +183,134 @@ test "Migrations bypass :name expansion, validate table name, tighten body split
     m6.migrate() ! { dup_migrate = E is .error && E.message.contains("Duplicate") }
     assert(dup_migrate && d6.statements.length == 0)
 }
+
+use valk.fs
+use valk.time
+
+test "Migrations: up/down, rollback, migrate_to, checksums, status, lock hooks, markers, and add_dir" {
+    // 1. Reversible migrations, migrate_up(steps), migrate_down(steps), rollback, migrate_to
+    let driver = fake()
+    driver.dialect_kind = sql.Dialect.postgres
+    let db = fake_db(driver)
+    let m = sql.Migrator.new(db)
+    m.add_reversible("0001-users", "CREATE TABLE users (id INT);", "DROP TABLE users;")
+    m.add_reversible("0002-posts", "CREATE TABLE posts (id INT);", "DROP TABLE posts;")
+    m.add_reversible("0003-tags", "CREATE TABLE tags (id INT);", "DROP TABLE tags;")
+
+    // migrate_up(2) runs only the first 2
+    driver.answer = .{}
+    let ran2 = m.migrate_up(2) ! { println(E.message) assert(false) return }
+    assert(ran2.length == 2 && (ran2.get(0) ! "") == "0001-users" && (ran2.get(1) ! "") == "0002-posts")
+    assert(driver.statements.contains("CREATE TABLE users (id INT)"))
+    assert(driver.statements.contains("CREATE TABLE posts (id INT)"))
+    assert(!driver.statements.contains("CREATE TABLE tags (id INT)"))
+
+    // Recorded checksum is 64-char SHA-256 hex
+    let expected_sum = sql.migration_checksum("CREATE TABLE users (id INT);")
+    assert(expected_sum.length == 64)
+
+    // status() reports applied, pending, checksum_match, has_down
+    driver.answer = .{
+        row(.{ "name" => sql.Value.of("0001-users"), "applied_at" => sql.Value.of("2026-01-01T00:00:00Z"), "checksum" => sql.Value.of(expected_sum) })
+        row(.{ "name" => sql.Value.of("0002-posts"), "applied_at" => sql.Value.of("2026-01-01T00:00:01Z"), "checksum" => sql.Value.of("tampered") })
+    }
+    let st = m.status() ! { println(E.message) assert(false) return }
+    assert(st.length == 3)
+    let s0 = st.get(0) ! { assert(false) return }
+    let s1 = st.get(1) ! { assert(false) return }
+    let s2 = st.get(2) ! { assert(false) return }
+    assert(s0.applied && s0.checksum_match && s0.has_down)
+    assert(s1.applied && !s1.checksum_match && s1.has_down)
+    assert(!s2.applied && s2.checksum_match && s2.has_down)
+
+    // verify() and verify_checksums catch tampering
+    let sum_err = false
+    m.verify() ! { sum_err = E is .error && E.message.contains("Checksum mismatch") }
+    assert(sum_err)
+    m.verify_checksums = true
+    let blocked = false
+    m.migrate() ! { blocked = E is .error && E.message.contains("Checksum mismatch") }
+    assert(blocked)
+    m.verify_checksums = false
+
+    // migrate_down(1) rolls back only 0002-posts
+    driver.statements.clear()
+    let rolled1 = m.rollback(1) ! { println(E.message) assert(false) return }
+    assert(rolled1.length == 1 && (rolled1.get(0) ! "") == "0002-posts")
+    assert(driver.statements.contains("DROP TABLE posts"))
+    assert(driver.statements.contains("DELETE FROM schema_migrations WHERE name = $1"))
+
+    // migrate_to("") rolls back all applied in reverse order
+    driver.statements.clear()
+    let rolled_all = m.migrate_to("") ! { println(E.message) assert(false) return }
+    assert(rolled_all.length == 2 && (rolled_all.get(0) ! "") == "0002-posts" && (rolled_all.get(1) ! "") == "0001-users")
+
+    // migrate_to("0001-users") rolls back 0002-posts when 0001 and 0002 are applied
+    driver.statements.clear()
+    let to_1 = m.migrate_to("0001-users") ! { println(E.message) assert(false) return }
+    assert(to_1.length == 1 && (to_1.get(0) ! "") == "0002-posts")
+
+    // migrate_to("0003-tags") applies 0003-tags
+    driver.statements.clear()
+    let to_3 = m.migrate_to("0003-tags") ! { println(E.message) assert(false) return }
+    assert(to_3.length == 1 && (to_3.get(0) ! "") == "0003-tags")
+
+    // Rolling back migration with no down SQL throws error
+    let m_nodown = sql.Migrator.new(db)
+    m_nodown.add("0001-users", "CREATE TABLE users (id INT);")
+    driver.answer = .{ row(.{ "name" => sql.Value.of("0001-users") }) }
+    let no_down_err = false
+    m_nodown.migrate_down(1) ! { no_down_err = E is .error && E.message.contains("no down SQL") }
+    assert(no_down_err)
+
+    // 2. Lock & advisory-lock hooks (always unlocked even on failure)
+    let lock_events: Array[String] = .{}
+    let l_drv = fake()
+    let l_m = sql.Migrator.new(fake_db(l_drv))
+    l_m.with_lock(fn(d: sql.Db) !sql.Error {
+        lock_events.append("lock")
+    }, fn(d: sql.Db) !sql.Error {
+        lock_events.append("unlock")
+    })
+    l_m.add("0001-fail", "CREATE TABLE x (id INT);")
+    l_drv.fail_with = "boom"
+    l_drv.fail_when = "CREATE TABLE x"
+    let lock_failed = false
+    l_m.migrate() ! { lock_failed = true }
+    assert(lock_failed && lock_events.length == 2 && (lock_events.get(0) ! "") == "lock" && (lock_events.get(1) ! "") == "unlock")
+
+    // Postgres advisory lock SQL
+    let pg_lock_drv = fake()
+    pg_lock_drv.dialect_kind = sql.Dialect.postgres
+    let pg_m = sql.Migrator.new(fake_db(pg_lock_drv)).use_advisory_lock(4242)
+    pg_m.add("0001", "SELECT 1;")
+    pg_m.migrate() ! { println(E.message) assert(false) return }
+    assert(pg_lock_drv.statements.contains("SELECT pg_advisory_lock($1)"))
+    assert(pg_lock_drv.statements.contains("SELECT pg_advisory_unlock($1)"))
+
+    // 3. add_many with -- +migrate Up / Down markers and paired .up.sql / .down.sql files
+    let p_drv = fake()
+    let p_m = sql.Migrator.new(fake_db(p_drv))
+    p_m.add_many(.{
+        "0001-users.sql" => "-- +migrate Up\nCREATE TABLE users (id INT);\n-- +migrate Down\nDROP TABLE users;\n"
+        "0002-posts.up.sql" => "CREATE TABLE posts (id INT);"
+        "0002-posts.down.sql" => "DROP TABLE posts;"
+    })
+    assert(p_m.migrations.length == 2)
+    let pm0 = p_m.migrations.get(0) ! { assert(false) return }
+    let pm1 = p_m.migrations.get(1) ! { assert(false) return }
+    assert(pm0.name == "0001-users.sql" && pm0.sql.contains("CREATE TABLE users") && pm0.down_sql.contains("DROP TABLE users"))
+    assert(pm1.name == "0002-posts" && pm1.sql == "CREATE TABLE posts (id INT);" && pm1.down_sql == "DROP TABLE posts;")
+
+    // 4. add_dir loads .sql files from filesystem
+    let tmp_dir = "/tmp/valk_sql_mig_test_%{time.mono_us()}"
+    fs.create_dir_all(tmp_dir) ! { assert(false) return }
+    defer fs.delete_all(tmp_dir) _
+    fs.write(tmp_dir + "/0001-init.sql", "-- migrate:up\nCREATE TABLE a (id INT);\n-- migrate:down\nDROP TABLE a;\n") ! { assert(false) return }
+    fs.write(tmp_dir + "/README.txt", "ignored") ! { assert(false) return }
+    let dir_m = sql.Migrator.new(fake_db(fake()))
+    dir_m.add_dir(tmp_dir) ! { println(E.message) assert(false) return }
+    assert(dir_m.migrations.length == 1)
+    let dm0 = dir_m.migrations.get(0) ! { assert(false) return }
+    assert(dm0.name == "0001-init.sql" && dm0.sql.contains("CREATE TABLE a") && dm0.down_sql.contains("DROP TABLE a"))
+}

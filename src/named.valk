@@ -3,9 +3,14 @@
 global no_values: Array[Value] (Array[Value]{})
 global no_named_values: Map[Value] (Map[Value]{})
 
+fn has_named_marker(statement: local &[u8]) bool {
+    return statement.contains_byte(':') || statement.contains_byte('@')
+}
+
 // The names of the placeholders of `statement`, in order, a name as often as it appears
-fn named_order(statement: String, dialect: Dialect) Array[String] {
+fn named_order(statement: local &[u8], dialect: Dialect) Array[String] {
     let names = Array[String]{}
+    if !has_named_marker(statement) : return names
     let i: uint = 0
     let length = statement.length
     while i < length {
@@ -14,43 +19,53 @@ fn named_order(statement: String, dialect: Dialect) Array[String] {
             i = skipped
             continue
         }
+        let pos = i
         let ch = statement[i++]
-        if ch != ':' : continue
-        if i < length && statement[i] == ':' {
-            while i < length && statement[i] == ':' : i++
+        if ch != ':' && ch != '@' : continue
+        // Skip `::` casts and `@@` system variables
+        if i < length && statement[i] == ch {
+            while i < length && statement[i] == ch : i++
             continue
         }
+        if ch == '@' && pos > 0 && is_word_byte(statement[pos - 1]) : continue
         if i >= length || !is_ident_start(statement[i]) : continue
         let start = i
         while i < length && is_word_byte(statement[i]) : i++
-        names.append(statement.range(start, i - start))
+        names.append(statement.view(start, i - start).to_string())
     }
     return names
 }
 
-/// Turns the `:name` placeholders of `statement` into the placeholders of `dialect` (`?`, or
-/// `$1`, `$2`, ... for Postgres) and returns the values in their order.
+/// Turns the `:name` and `@name` placeholders of `statement` into the placeholders of `dialect`
+/// (`?`, or `$1`, `$2`, ... for Postgres) and returns the values in their order.
 ///
 /// A name used twice takes its value twice, and a list (an array) becomes one placeholder per
 /// item, so `IN (:ids)` works for any number of ids; an empty list becomes `NULL`, which
-/// matches nothing. Text in quotes is left alone, and so is a Postgres cast such as `::int`.
-/// Throws `syntax` for a name `values` does not hold; values no placeholder names are left out.
+/// matches nothing. Text in quotes is left alone, and so are Postgres casts (`::int`) and MySQL
+/// system variables (`@@version`). Throws `syntax` for a name `values` does not hold; values no
+/// placeholder names are left out.
 ///
 /// `Db` does this for every statement; this is for code that passes a statement on.
 ///
 /// ```valk
 /// let statement, args = sql.named("SELECT * FROM users WHERE id IN (:ids)", .{ "ids" => ids }) ! panic("%{E.message}")
 /// ```
-+ fn named(statement: String, values: ?Map[Value], dialect: Dialect (Dialect.sqlite)) (String, Array[Value]) !Error {
++ fn named(statement: local &[u8], values: ?Map[Value], dialect: Dialect (Dialect.sqlite)) (String, Array[Value]) !Error {
     let args = Array[Value]{}
     let text, _ = bind_named_ex(statement, values, args, dialect, null) !>
     return (text, args)
 }
 
+/// Like `named`, binding placeholders from the fields of a class or struct `record` (respecting
+/// `$tag(sql: ...)`, `$tag(sql: "-")`, and `$tag(inline)`).
++ fn named_for[T](statement: local &[u8], record: T, dialect: Dialect (Dialect.sqlite)) (String, Array[Value]) !Error {
+    return named(statement, params_of[T](record), dialect) !>
+}
+
 /// Buffer-reusing form of `named`: appends the rewritten SQL to `out` and appends its bound
 /// values to `args`. Clear `out` and `args` before reusing across calls.
-+ fn named_into(statement: String, values: ?Map[Value], out: ByteBuffer, args: Array[Value], dialect: Dialect (Dialect.sqlite)) !Error {
-    if !statement.contains_byte(':') {
++ fn named_into(statement: local &[u8], values: ?Map[Value], out: ByteBuffer, args: Array[Value], dialect: Dialect (Dialect.sqlite)) !Error {
+    if !has_named_marker(statement) {
         out.write(statement)
         return
     }
@@ -59,62 +74,62 @@ fn named_order(statement: String, dialect: Dialect) Array[String] {
 
 // The statement with the placeholders of `dialect`, returning `(text, has_list)` and optionally
 // collecting the placeholder names in the same pass
-fn bind_named_ex(statement: String, values: ?Map[Value], args: Array[Value], dialect: Dialect, names: ?Array[String]) (String, bool) !Error {
-    if !statement.contains_byte(':') : return (statement, false)
+fn bind_named_ex(statement: local &[u8], values: ?Map[Value], args: Array[Value], dialect: Dialect, names: ?Array[String]) (String, bool) !Error {
+    if !has_named_marker(statement) : return (statement.to_string(), false)
     let out = ByteBuffer.new(statement.length + 16)
     let has_list = scan_named(statement, values, out, args, dialect, names) !>
-    return (out.to_string(), has_list)
+    return (out.into_string(), has_list)
 }
 
-// Copies `statement` into `out` with placeholders for every `:name`. Returns whether any bound
-// value was a `TYPE.list`. When `names` is provided, appends each placeholder name in order.
-fn scan_named(statement: String, values: ?Map[Value], out: ByteBuffer, args: Array[Value], dialect: Dialect, names: ?Array[String]) bool !Error {
+// Copies `statement` into `out` with placeholders for every `:name` / `@name`. Returns whether
+// any bound value was a `TYPE.list`. When `names` is provided, appends each name in order.
+fn scan_named(statement: local &[u8], values: ?Map[Value], out: ByteBuffer, args: Array[Value], dialect: Dialect, names: ?Array[String]) bool !Error {
     let i: uint = 0
+    let copy_start: uint = 0
     let length = statement.length
     let has_list = false
     while i < length {
-        // Quoted text and comments are copied as they are
         let skipped = skip_quoted(statement, i, dialect)
         if skipped > i {
-            while i < skipped : out.write_byte(statement[i++])
+            i = skipped
             continue
         }
+        let pos = i
         let ch = statement[i++]
-        if ch != ':' {
-            out.write_byte(ch)
+        if ch != ':' && ch != '@' : continue
+        // `::type` casts and `@@var` system variables are left intact
+        if i < length && statement[i] == ch {
+            while i < length && statement[i] == ch : i++
             continue
         }
-        // `::type` casts (and any run of multiple colons) are left intact
-        if i < length && statement[i] == ':' {
-            out.write_byte(':')
-            while i < length && statement[i] == ':' {
-                out.write_byte(':')
-                i++
-            }
-            continue
-        }
-        // Colon not followed by an identifier start (e.g. Postgres `arr[1:2]` or `:123`)
-        if i >= length || !is_ident_start(statement[i]) {
-            out.write_byte(ch)
-            continue
-        }
+        // `@` immediately after a word byte is not a placeholder
+        if ch == '@' && pos > 0 && is_word_byte(statement[pos - 1]) : continue
+        // Marker not followed by an identifier start (e.g. Postgres `arr[1:2]` or `:123`)
+        if i >= length || !is_ident_start(statement[i]) : continue
         let start = i
         while i < length && is_word_byte(statement[i]) : i++
-        let name = statement.range(start, i - start)
-        if isset(names) : names.append(name)
-        let named_values = values ?? throw .syntax("No value for the placeholder ':" + name + "'", "", statement)
-        let value = named_values.get(name) ! {
-            throw .syntax("No value for the placeholder ':" + name + "'", "", statement)
+        let name_view = statement.view(start, i - start)
+        if isset(names) : names.append(name_view.to_string())
+        let named_values = values ?? {
+            let prefix = ch == '@' ? "@" : ":"
+            throw .syntax("No value for the placeholder '" + prefix + name_view.to_string() + "'", "", statement.to_string())
         }
+        let value = named_values.get(name_view) ! {
+            let prefix = ch == '@' ? "@" : ":"
+            throw .syntax("No value for the placeholder '" + prefix + name_view.to_string() + "'", "", statement.to_string())
+        }
+        if pos > copy_start : out.write(statement.view(copy_start, pos - copy_start))
         if value.type == TYPE.list : has_list = true
         place_value(out, args, value, dialect, 0)
+        copy_start = i
     }
+    if copy_start < length : out.write(statement.view(copy_start, length - copy_start))
     return has_list
 }
 
 // Copies `statement` into `out`, tolerating missing placeholders (used by non-throwing `to_sql`).
-fn write_raw_fragment(out: ByteBuffer, args: Array[Value], statement: String, values: ?Map[Value], dialect: Dialect) {
-    if !statement.contains_byte(':') {
+fn write_raw_fragment(out: ByteBuffer, args: Array[Value], statement: local &[u8], values: ?Map[Value], dialect: Dialect) {
+    if !has_named_marker(statement) {
         out.write(statement)
         return
     }
@@ -131,7 +146,7 @@ fn write_raw_fragment(out: ByteBuffer, args: Array[Value], statement: String, va
 // Where the quoted text or comment that starts at `i` ends, or `i` when none starts there. A
 // doubled quote inside ends the text and starts it again, which comes to the same. A backslash
 // escapes the next byte in MySQL strings and in Postgres `E'...'` strings.
-fn skip_quoted(text: String, i: uint, dialect: Dialect (Dialect.sqlite)) uint {
+fn skip_quoted(text: local &[u8], i: uint, dialect: Dialect (Dialect.sqlite)) uint {
     let length = text.length
     let ch = text[i]
     let mysql = dialect == Dialect.mysql
@@ -201,7 +216,7 @@ fn skip_quoted(text: String, i: uint, dialect: Dialect (Dialect.sqlite)) uint {
 }
 
 // `E'` or `e'`, not the end of a longer word
-fn is_escape_prefix(text: String, quote: uint) bool {
+fn is_escape_prefix(text: local &[u8], quote: uint) bool {
     if quote == 0 || (text[quote - 1] != 'E' && text[quote - 1] != 'e') : return false
     return quote == 1 || !is_word_byte(text[quote - 2])
 }
