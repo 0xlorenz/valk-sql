@@ -1,23 +1,24 @@
 # valk-sql
 
-One unified SQL toolkit for Valk — connection pools, migrations, query builder, and typed row mapping across SQLite, MySQL, and Postgres.
+Write your SQL queries, migrations, and row mapping once — run on SQLite in tests and PostgreSQL or MySQL in production.
 
-**[Documentation](https://0xlorenz.github.io/valk-sql/) · [Step-by-Step Guide](https://0xlorenz.github.io/valk-sql/tutorial.html) · [Query Builder & Recipes](https://0xlorenz.github.io/valk-sql/gallery.html) · [API Reference](docs/api.md)**
+**[Documentation](https://0xlorenz.github.io/valk-sql/) · [Queries & Mapping](https://0xlorenz.github.io/valk-sql/queries.html) · [Query Builder & Migrations](https://0xlorenz.github.io/valk-sql/builder.html) · [API Reference](docs/api.md)**
 
 ## Install
 
-Requires Valk 0.12.0 or newer. Install `valk-sql` together with the driver for your database:
+Requires Valk 0.12.0 or newer. Install `valk-sql` alongside the driver package for your database:
 
 ```sh
 vman install github.com/0xlorenz/valk-sql
-
-# Pick your driver:
-vman install github.com/0xlorenz/valk-sqlite
-vman install github.com/0xlorenz/valk-postgres
-vman install github.com/0xlorenz/valk-mysql
 ```
 
-## Quick start
+| Database | Driver package | Placeholders | Identifier quoting |
+| :--- | :--- | :--- | :--- |
+| **SQLite** | `vman install github.com/0xlorenz/valk-sqlite` | `?` | `"table"."col"` |
+| **PostgreSQL** | `vman install github.com/0xlorenz/valk-postgres` | `$1, $2, ...` | `"table"."col"` |
+| **MySQL** | `vman install github.com/0xlorenz/valk-mysql` | `?` | `` `table`.`col` `` |
+
+## Example
 
 ```rust
 use sql
@@ -27,6 +28,7 @@ class User {
     id: uint $tag(omitempty)
     name: String
     age: int
+    active: bool (true) $tag(sql: "is_active")
 }
 
 fn main() {
@@ -34,55 +36,33 @@ fn main() {
     defer db.close()
 
     // Named parameters are always bound — never interpolated
-    db.exec("INSERT INTO users (name, age) VALUES (:name, :age)", .{
-        "name" => "Ada"
-        "age" => 36
-    }) ! panic(E.message)
+    db.exec(
+        "INSERT INTO users (name, age, is_active) VALUES (:name, :age, :active)",
+        .{ "name" => "Ada", "age" => 36, "active" => true }
+    ) ! panic(E.message)
 
-    // Stream rows straight into your class
-    let adults = db.all_to[User]("SELECT id, name, age FROM users WHERE age >= :min", .{
-        "min" => 18
-    }) ! panic(E.message)
-
-    // Or chain portable queries with the query builder
-    let rows = db.select("users.name, count(posts.id) AS posts")
+    // Compose portable queries with the builder and scan straight into your class
+    let adults = db.select("id, name, age, is_active")
         .from("users")
-        .left_join("posts", "posts.user_id = users.id")
-        .where("users.active", true)
-        .group_by("users.id")
-        .order_by("posts DESC")
-        .limit(10)
-        .all() ! panic(E.message)
+        .where("is_active", true)
+        .where("age", ">=", 18)
+        .order_by("age DESC")
+        .limit(20)
+        .all_to[User]() ! panic(E.message)
 
     let total = db.scalar[int]("SELECT count(*) FROM users") ! panic(E.message)
-    println("adults: " + adults.length + ", active: " + rows.length + ", total: " + total)
+    println("fetched: " + adults.length + " / total: " + total)
 }
 ```
 
-Ready to set up pools, transactions, and embedded migrations? Follow the **[Step-by-Step Guide](https://0xlorenz.github.io/valk-sql/tutorial.html)**.
+## What's included
 
-## Highlights
-
-- **Multi-dialect portability** — One `sql.Db` API over SQLite, MySQL, and Postgres; switches placeholders (`?` vs `$1`), identifier quoting, upserts, and advisory locks automatically.
-- **Safe named parameters** — Use `:name` and `@name` with repeated names and automatic `IN (:ids)` array expansion while preserving SQL strings, Postgres `::` casts, MySQL `@@vars`, and JSON operators.
-- **Expressive query builder** — Fluent `SELECT`, `INSERT`, `UPDATE`, `DELETE`, nested `AND`/`OR` groups, joins, CTEs, subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `FOR UPDATE SKIP LOCKED`, upserts, and keyset `chunk_by_id`. See **[Query Builder & Recipes](https://0xlorenz.github.io/valk-sql/gallery.html)**.
-- **Typed row mapping** — Stream directly into classes via `all_to[T]`, `one_to[T]`, `each_to[T]`, `scalar[T]`, `$tag(sql: ...)` / `$tag(inline)` / `$tag(omitempty)`, `sql.values_of`, and reusable `RowScanner[T]`.
-- **Transactions & migrations** — Closure transactions, `defer tx.close()`, nested savepoints, `TxOptions` isolation & deadlock retries, plus `#embed_dir` reversible migrations with SHA-256 checksum verification.
-- **Thread-local connection pools** — O(1) FIFO waiter queue, `pool.with` / `pool.with_tx`, health checks, idle/lifetime eviction, warming, and live `PoolStats`.
-
-<details>
-<summary><strong>Prepared statements &amp; zero-allocation fast paths</strong></summary>
-
-Alongside the ergonomic named APIs, `valk-sql` provides prepared, cached, positional, and buffer-reusing fast paths at every layer:
-
-| Layer | Ergonomic / Named API | Fast Path / Buffer-Reusing API |
-| :--- | :--- | :--- |
-| `Db` & `Tx` | `exec`, `all`, `one`, `value`, `scalar[T]`, `all_to[T]` | `exec_raw`, `all_raw`, `one_raw`, `value_raw`, `scalar_raw[T]`, `all_raw_to[T]` |
-| `Statement` | `prepare`, `prepare_cached`, `exec`, `exec_many` | `exec_args`, `exec_many_args`, `all_args`, `one_args_to[T]`, `each_args_to[T]` |
-| Query & SQL | `sql.named`, `sql.quote_identifier`, `query.to_sql` | `sql.named_into`, `sql.quote_identifier_into`, `query.to_sql_args`, `query.build_into` |
-| Row Scanning | `sql.rows_to[T]`, `sql.scan_all[T]` | `sql.RowScanner[T]` + `sql.ColumnarRows` (O(1) column-index binding) |
-
-</details>
+- **One `sql.Db` across dialects** — Handles `?` vs `$1` placeholders, identifier quoting, upserts (`ON CONFLICT` / `ON DUPLICATE KEY UPDATE`), and migration advisory locks automatically.
+- **Named parameters & typed row mapping** — `:name` / `@name` placeholders with `IN (:ids)` array expansion, streaming `all_to[T]` / `one_to[T]` / `each_to[T]` / `scalar[T]`, `$tag(sql: ...)` / `$tag(inline)` / `$tag(omitempty)`, and `sql.values_of`.
+- **Multi-dialect query builder** — Fluent `SELECT`, `INSERT`, `UPDATE`, `DELETE`, nested `AND`/`OR` condition groups, joins, CTEs, subqueries, `UNION`/`INTERSECT`/`EXCEPT`, `FOR UPDATE SKIP LOCKED`, upserts, and keyset `chunk_by_id`.
+- **Transactions & connection pools** — Closure transactions, `defer tx.close()`, nested savepoints, `TxOptions` isolation & deadlock retries, plus thread-local `sql.Pool` with O(1) FIFO waiters, health checks, lifetime eviction, and `PoolStats`.
+- **Embedded & reversible migrations** — Ship `.sql` migrations inside your binary with `#embed_dir`, verify SHA-256 checksums, coordinate with advisory locks, and roll back step-by-step.
+- **Prepared & zero-allocation fast paths** — `prepare_cached`, positional `*_raw` / `*_args` methods, buffer-reusing `named_into` / `build_into`, and reusable `RowScanner[T]` + `ColumnarRows`. See [Prepared & Fast Paths](https://0xlorenz.github.io/valk-sql/queries.html#fast-paths).
 
 ## Development
 

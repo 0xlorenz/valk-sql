@@ -1,0 +1,483 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Queries, Mapping &amp; Transactions — valk-sql</title>
+  <meta name="description" content="Connection pools, named queries, sql.Value, typed row mapping into Valk classes, transactions, savepoints, prepared fast paths, and SQLite testing." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">db</span>
+          <span>valk-sql</span>
+          <span class="brand-ver">v0.5.4</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="queries.html" class="active">Queries &amp; Mapping</a>
+        <a href="builder.html">Builder &amp; Migrations</a>
+        <a href="https://github.com/0xlorenz/valk-sql" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a href="index.html">Overview &amp; Install</a>
+        <a href="index.html#drivers">Supported Drivers</a>
+        <a href="index.html#end-to-end">End-to-End Example</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Queries &amp; Mapping</div>
+        <a href="#pools" class="active">Connections &amp; Pools</a>
+        <a href="#queries">Queries &amp; Named Params</a>
+        <a href="#mapping">Row Mapping &amp; Tags</a>
+        <a href="#transactions">Transactions &amp; Savepoints</a>
+        <a href="#fast-paths">Prepared &amp; Fast Paths</a>
+        <a href="#testing">Testing &amp; Custom Drivers</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Query Builder &amp; Migrations</div>
+        <a href="builder.html#select-where">Select, Where &amp; AND/OR</a>
+        <a href="builder.html#joins-ctes">Joins, CTEs &amp; Subqueries</a>
+        <a href="builder.html#set-locking">Set Ops &amp; Row Locking</a>
+        <a href="builder.html#pagination">Pagination &amp; Chunking</a>
+        <a href="builder.html#writes-upserts">Inserts, Updates &amp; Upserts</a>
+        <a href="builder.html#migrations">Embedded Migrations</a>
+        <a href="builder.html#dialects-errors">Dialects &amp; Errors</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-sql/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sql" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">QUERIES, MAPPING &amp; TRANSACTIONS</div>
+          <h1>Executing Queries &amp; Managing Connections</h1>
+          <p>
+            Configure connection pools, bind named parameters safely, scan rows straight into Valk classes,
+            coordinate transactions and savepoints, and switch to prepared zero-allocation fast paths on hot loops.
+          </p>
+        </div>
+
+        <!-- 1. CONNECTIONS & POOLS -->
+        <section id="pools" class="doc-section">
+          <div class="section-heading">
+            <h2>Connections &amp; Connection Pools</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/pool.valk" target="_blank" rel="noopener">src/pool.valk ↗</a>
+          </div>
+          <p>
+            CLI tools and single-connection scripts open a <code>sql.Db</code> directly with <code>defer db.close()</code>.
+            For servers handling concurrent coroutines, create a thread-local <code>sql.Pool</code> via a <code>global</code>:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Thread-local Pool &amp; scoped checkout</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use sql
+use sqlite
+
+// Connections belong to one thread, so a server gives each worker thread its own pool via `global`.
+global pool: sql.Pool (sql.Pool.new(fn() sql.Db !sql.Error {
+    return sqlite.database(sqlite.open("app.db") ! throw .connect(E.message, "", ""))
+}, 8, 4)) // max_connections: 8, max_idle: 4
+
+fn handle_request() String !sql.Error {
+    // Scoped checkout: returns the connection automatically, and discards it on .closed / .connect
+    let total = pool.with_result[int](fn(db: sql.Db) int !sql.Error {
+        return db.scalar[int]("SELECT count(*) FROM users") !>
+    }) !>
+    return "users: " + total
+}</code></pre>
+          </div>
+
+          <p>
+            Configure lifetimes, idle eviction, wait timeouts, and health checks directly on the pool, warm idle connections at startup,
+            and inspect live counters through <code>pool.stats()</code> (<code>PoolStats</code>):
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Lifetimes, health checks, warming &amp; PoolStats</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">pool.max_idle_ms = 60_000       // Evict idle connections after 60s
+pool.max_lifetime_ms = 600_000  // Replace connections older than 10m
+pool.wait_timeout_ms = 5_000    // Throw .timeout if no slot frees within 5s
+pool.check_on_get = true        // Ping idle connections before handing them out
+
+// Pre-open idle connections at startup
+pool.warm(4) ! panic(E.message)
+
+// Pooled transaction with retry options
+pool.with_tx(fn(tx: sql.Tx) !sql.Error {
+    tx.exec("UPDATE counters SET n = n + 1 WHERE name = :name", .{ "name" => "hits" }) !>
+}, sql.TxOptions { max_retries: 3 }) ! panic(E.message)
+
+// Manual checkout when crossing helper boundaries:
+let db = pool.get() ! panic(E.message)
+defer pool.put(db) // Or call pool.discard(db) if the connection broke
+
+// Observability, proactive eviction &amp; graceful shutdown
+let stats = pool.stats()
+println("open=" + stats.open + " in_use=" + stats.in_use + " idle=" + stats.idle + " waiters=" + stats.waiters)
+pool.evict_expired()
+// On shutdown: pool.close()</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>O(1) FIFO waiters:</strong> When all <code>max_connections</code> slots are checked out,
+            <code>get()</code> parks the coroutine on an internal <code>Deque</code> queue and wakes callers in strict FIFO order as connections return.
+            Scoped helpers — <code>with</code>, <code>with_conn</code>, <code>with_result[T]</code>, <code>with_tx</code>, and <code>with_tx_result[T]</code> — automatically discard broken connections instead of returning them to the idle list.
+          </div>
+        </section>
+
+        <!-- 2. EXECUTING QUERIES, NAMED PARAMS & VALUES -->
+        <section id="queries" class="doc-section">
+          <div class="section-heading">
+            <h2>Executing Queries, Named Parameters &amp; <code>sql.Value</code></h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/named.valk" target="_blank" rel="noopener">src/named.valk ↗</a>
+          </div>
+          <p>
+            <code>Db</code> and <code>Tx</code> share the same query methods. Every method accepts named placeholders
+            (<code>:name</code> or <code>@name</code>) and rewrites them for the active dialect (<code>?</code> on SQLite/MySQL, <code>$1, $2</code> on Postgres):
+          </p>
+
+          <ul class="simple-list">
+            <li><code>exec(sql, values)</code> — runs <code>INSERT</code> / <code>UPDATE</code> / <code>DELETE</code> and returns affected row count (use <code>db.last_insert_id()</code> on SQLite/MySQL).</li>
+            <li><code>all(sql, values)</code> — reads all rows into <code>Array[Map[sql.Value]]</code>.</li>
+            <li><code>one(sql, values)</code> — returns the first row or <code>null</code>.</li>
+            <li><code>value(sql, values)</code> / <code>scalar[T](sql, values)</code> — returns the first column of the first row as <code>sql.Value</code> or typed <code>T</code>.</li>
+            <li><code>query(sql, values)</code> / <code>each_row(sql, values, fn)</code> — streams one row at a time without buffering the entire result set.</li>
+          </ul>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Repeated named parameters &amp; IN (:list) expansion</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Repeated names (:who and @who) bind cleanly; arrays auto-expand for IN (:statuses).
+let orders = db.all(
+    "SELECT id, total FROM orders WHERE customer = :who AND status IN (:statuses) OR referrer = @who",
+    .{
+        "who" => 7
+        "statuses" => Array[String]{ "new", "paid" }
+    }
+) ! panic(E.message)
+
+let ids = Array[int]{ 1, 2, 3 }
+let users = db.all("SELECT id, name FROM users WHERE id IN (:ids)", .{ "ids" => ids }) ! panic(E.message)</code></pre>
+          </div>
+
+          <p>
+            An empty list expands to <code>NULL</code> so both <code>IN (:ids)</code> and <code>NOT IN (:ids)</code> match nothing.
+            Quoted strings (including MySQL backslash escapes), Postgres <code>::</code> casts, MySQL <code>@@vars</code>,
+            and Postgres JSON operators (<code>?</code>, <code>@&gt;</code>, <code>&lt;@</code>) are left intact.
+            Missing parameters throw <code>.syntax</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Inspecting and constructing sql.Value</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let row = db.one("SELECT name, age, active, meta FROM users WHERE id = :id", .{ "id" => 1 }) ! panic(E.message)
+if isset(row) {
+    let v = row.get("name") !? sql.Value.null()
+    v.is_null()             // also: is_bool, is_int, is_float, is_text, is_blob, is_list
+    v.to_string()           // formats numbers; NULL becomes ""
+    v.to_string_or_null()   // null for SQL NULL
+    v.to_int()              // also: to_uint(), to_float()
+    v.to_bool()             // case-insensitive "true"/"yes"/"on"/"t"/"1", or non-zero number
+    v.to_json()             // parses JSON text into json.Value
+    let same = v == sql.Value.of("Ada")
+}
+
+// Integers (i8..u64), floats, strings, bools, JSON values, and arrays convert automatically.
+// Explicit constructors for binary data, lists, or generic values:
+let blob = sql.Value.of_blob(raw_bytes)
+let slice_blob = sql.Value.of_blob_bytes(byte_slice)
+let list = sql.Value.of_list(Array[sql.Value]{ sql.Value.of_int(1), sql.Value.of_int(2) })
+let converted = sql.convert(maybe_nullable)</code></pre>
+          </div>
+        </section>
+
+        <!-- 3. TYPED ROW MAPPING -->
+        <section id="mapping" class="doc-section">
+          <div class="section-heading">
+            <h2>Mapping Rows into Valk Classes</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/scan.valk" target="_blank" rel="noopener">src/scan.valk ↗</a>
+          </div>
+          <p>
+            Scan rows straight into your own classes or structs with <code>all_to[T]</code>, <code>one_to[T]</code>,
+            <code>each_to[T]</code>, and <code>scalar[T]</code> — available on <code>Db</code>, <code>Tx</code>, <code>Statement</code>, and <code>Query</code>.
+            Rows stream through a single reused row map and decode numeric fields directly without intermediate JSON allocations.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Class field tags, inline structs &amp; writing back</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">class Address {
+    city: String
+    zip: String
+}
+
+class User {
+    id: uint $tag(omitempty)
+    full_name: String $tag(sql: "full_name", json: "fullName")
+    nickname: ?String $tag(omitempty)
+    active: bool (false) $tag(sql: "is_active")
+    address: Address $tag(inline, sql_prefix: "addr_")
+    cached: String ("") $tag(sql: "-")
+}
+
+// Stream rows directly into User instances
+let users = db.all_to[User](
+    "SELECT id, full_name, nickname, is_active, addr_city, addr_zip FROM users"
+) ! panic(E.message)
+
+let found = db.one_to[User]("SELECT * FROM users WHERE id = :id", .{ "id" => 1 }) ! panic(E.message)
+
+// Map a class back to columns for INSERT / UPDATE (omits zero omitempty fields like id)
+db.insert_into("users").values(sql.values_of(user)).run() ! panic(E.message)
+db.update("users").set_many(sql.values_of(user)).where("id", user.id).run() ! panic(E.message)
+
+// Bind all non-skipped fields (including false/zero omitempty fields) for named parameters
+let (stmt, args) = sql.named_for(
+    "UPDATE users SET is_active = :is_active WHERE id = :id",
+    user,
+    db.dialect
+) ! panic(E.message)</code></pre>
+          </div>
+
+          <ul class="simple-list">
+            <li><strong>Column tags</strong> — <code>$tag(sql: "col")</code> sets the column name independently of <code>json</code> tags; <code>$tag(sql: "-")</code> skips the field completely.</li>
+            <li><strong>Flattened nested structs</strong> — <code>$tag(inline)</code> with optional <code>$tag(sql_prefix: "addr_")</code> maps nested fields onto parent columns.</li>
+            <li><strong>Nulls &amp; defaults</strong> — <code>$tag(omitempty)</code> skips zero/empty/null fields in <code>sql.values_of</code> and allows missing or <code>NULL</code> columns when a default exists.</li>
+            <li><strong>Booleans &amp; custom types</strong> — Postgres native booleans and SQLite/MySQL <code>0</code>/<code>1</code> work automatically (pass <code>bool_columns</code> for text booleans like <code>"true"</code>/<code>"yes"</code>). Custom types implementing <code>to_sql_value()</code>/<code>from_sql_value</code> or <code>to_json_string()</code>/<code>from_json_value_auto</code> (such as <code>uuid.Uuid</code>, <code>uuid.Ulid</code>, <code>decimal.Decimal</code>) convert automatically.</li>
+            <li><strong>Standalone helpers</strong> — <code>sql.scan_all[T]</code>, <code>sql.scan_one[T]</code>, <code>sql.scan_optional[T]</code>, <code>sql.scan_scalar[T]</code>, <code>sql.scan_scalars[T]</code>, <code>sql.each_row[T]</code>, <code>sql.row_to[T]</code>, <code>sql.rows_to[T]</code>, and <code>sql.params_of</code>.</li>
+          </ul>
+        </section>
+
+        <!-- 4. TRANSACTIONS, SAVEPOINTS & CANCELLATION -->
+        <section id="transactions" class="doc-section">
+          <div class="section-heading">
+            <h2>Transactions, Savepoints &amp; Cancellation</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/transaction.valk" target="_blank" rel="noopener">src/transaction.valk ↗</a>
+          </div>
+          <p>
+            Use <code>db.transaction</code> for short atomic blocks — it commits on normal return and rolls back automatically if the closure throws:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Closure transaction</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">db.transaction(fn(tx: sql.Db) !sql.Error {
+    tx.exec("UPDATE accounts SET balance = balance - :amt WHERE id = :id", .{ "amt" => 10, "id" => 1 }) !>
+    tx.exec("UPDATE accounts SET balance = balance + :amt WHERE id = :id", .{ "amt" => 10, "id" => 2 }) !>
+}) ! panic(E.message)</code></pre>
+          </div>
+
+          <p>
+            When logic spans early returns or helper functions, open an explicit <code>Tx</code> with <code>db.begin_transaction()</code> and pair it with
+            <code>defer tx.close()</code>. If <code>tx.commit()</code> has not succeeded, <code>close()</code> rolls back automatically and any later call fails safely with <code>.closed</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Explicit Tx, nested savepoints &amp; TxOptions retries</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">fn transfer(db: sql.Db, from: int, to: int, amount: int) String !sql.Error {
+    let tx = db.begin_transaction() !>
+    defer tx.close() // Rolls back on early return, error, or panic
+
+    tx.exec("UPDATE accounts SET balance = balance - :amt WHERE id = :id", .{ "amt" => amount, "id" => from }) !>
+    if (tx.value("SELECT balance FROM accounts WHERE id = :id", .{ "id" => from }) !>).to_int() < 0 {
+        return "insufficient funds"
+    }
+
+    // Nested savepoint: composable closure or manual tx.savepoint / release / rollback_to
+    tx.transaction(fn(inner: sql.Tx) !sql.Error {
+        inner.exec("INSERT INTO audit_log (from_id, to_id, amount) VALUES (:f, :t, :a)", .{
+            "f" => from, "t" => to, "a" => amount
+        }) !>
+    }) !>
+
+    tx.exec("UPDATE accounts SET balance = balance + :amt WHERE id = :id", .{ "amt" => amount, "id" => to }) !>
+    tx.commit() !>
+    return "ok"
+}
+
+// Isolation levels, read-only mode, automatic nested savepoints &amp; deadlock retries
+let remaining = db.with_tx_result[int](fn(tx: sql.Tx) int !sql.Error {
+    tx.exec("UPDATE inventory SET qty = qty - 1 WHERE sku = :sku", .{ "sku" => "KB-01" }) !>
+    return tx.scalar[int]("SELECT qty FROM inventory WHERE sku = :sku", .{ "sku" => "KB-01" }) !>
+}, sql.TxOptions {
+    isolation: .serializable
+    max_retries: 3
+    retry_delay_ms: 25
+}) ! panic(E.message)</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Timeouts &amp; early cancellation:</strong> Set <code>pool.wait_timeout_ms</code> to bound connection acquisition (throws <code>.timeout</code>),
+            return <code>false</code> from any <code>each_row</code> / <code>each_to</code> / <code>chunk</code> callback to cancel a stream immediately and close the cursor,
+            and use <code>sql.is_retryable_error(E)</code> when writing custom retry loops.
+          </div>
+        </section>
+
+        <!-- 5. PREPARED STATEMENTS & ZERO-ALLOCATION FAST PATHS -->
+        <section id="fast-paths" class="doc-section">
+          <div class="section-heading">
+            <h2>Prepared Statements &amp; Zero-Allocation Fast Paths</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/statement.valk" target="_blank" rel="noopener">src/statement.valk ↗</a>
+          </div>
+          <p>
+            For queries inside tight loops, prepare statements once so placeholders are parsed upfront and identical SQL is sent on every call.
+            <code>db.prepare_cached(sql)</code> caches compiled <code>Statement</code> objects per connection (up to <code>db.statement_cache_size</code>, default <code>256</code>;
+            clear with <code>db.clear_statement_cache()</code>). List expansion is not allowed on prepared statements.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Prepared batching, positional args &amp; reusable RowScanner</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let insert = db.prepare_cached("INSERT INTO users (name, age) VALUES (:name, :age)") ! panic(E.message)
+
+// Named execution or batched execution reusing a single arg buffer
+insert.exec(.{ "name" => "Ada", "age" => 36 }) ! panic(E.message)
+insert.exec_many(user_maps) ! panic(E.message)
+
+// Zero-map positional fast path
+insert.exec_args(Array[sql.Value]{ sql.Value.of("Grace"), sql.Value.of_int(42) }) ! panic(E.message)
+
+// Direct positional query bypassing :name scanning and Map allocation
+let found = db.one_raw_to[User](
+    "SELECT id, name, age FROM users WHERE id = ?",
+    Array[sql.Value]{ sql.Value.of_int(7) }
+) ! panic(E.message)
+
+// Reusable RowScanner[T] (O(1) index binding when driver implements sql.ColumnarRows)
+let scanner = sql.RowScanner[User].new()
+let users = scanner.scan_all(db.query_raw("SELECT id, name, age FROM users") ! panic(E.message)) ! panic(E.message)</code></pre>
+          </div>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Layer</th>
+                  <th>Named / Ergonomic API</th>
+                  <th>Positional / Buffer-Reusing Fast Path</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td><code>Db</code> &amp; <code>Tx</code></td>
+                  <td><code>exec</code>, <code>query</code>, <code>all</code>, <code>one</code>, <code>value</code>, <code>scalar[T]</code>, <code>each_row</code>, <code>all_to[T]</code>, <code>one_to[T]</code>, <code>each_to[T]</code></td>
+                  <td><code>exec_raw</code>, <code>query_raw</code>, <code>all_raw</code>, <code>one_raw</code>, <code>value_raw</code>, <code>scalar_raw[T]</code>, <code>each_row_raw</code>, <code>all_raw_to[T]</code>, <code>one_raw_to[T]</code>, <code>each_raw_to[T]</code></td>
+                </tr>
+                <tr>
+                  <td><code>Statement</code></td>
+                  <td><code>exec</code>, <code>exec_many</code>, <code>all</code>, <code>one</code>, <code>value</code>, <code>scalar[T]</code>, <code>all_to[T]</code>, <code>one_to[T]</code>, <code>each_to[T]</code></td>
+                  <td><code>exec_args</code>, <code>exec_many_args</code>, <code>query_args</code>, <code>all_args</code>, <code>one_args</code>, <code>value_args</code>, <code>scalar_args[T]</code>, <code>each_row_args</code>, <code>all_args_to[T]</code>, <code>one_args_to[T]</code>, <code>each_args_to[T]</code></td>
+                </tr>
+                <tr>
+                  <td>Builders &amp; SQL</td>
+                  <td><code>sql.named</code>, <code>sql.quote_identifier</code>, <code>query.to_sql</code></td>
+                  <td><code>sql.named_into</code>, <code>sql.quote_identifier_into</code>, <code>query.to_sql_args</code>, <code>query.build_into</code>, <code>query.build_into_writer</code></td>
+                </tr>
+                <tr>
+                  <td>Row Scanning</td>
+                  <td><code>sql.rows_to[T]</code>, <code>sql.scan_all[T]</code></td>
+                  <td><code>sql.RowScanner[T]</code> + <code>sql.ColumnarRows</code> (O(1) column-index binding)</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </section>
+
+        <!-- 6. TESTING & CUSTOM DRIVERS -->
+        <section id="testing" class="doc-section">
+          <div class="section-heading">
+            <h2>Testing with In-Memory SQLite &amp; Custom Drivers</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/example/main.valk" target="_blank" rel="noopener">example/main.valk ↗</a>
+          </div>
+          <p>
+            Run fast, isolated integration tests against an in-memory SQLite database — applying the exact same embedded migrations your application runs in production:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>tests/users_test.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use sql
+use sqlite
+
+fn open_test_db() sql.Db {
+    let db = sqlite.database(sqlite.open(":memory:") ! panic(E.message))
+    let migrator = sql.Migrator.new(db)
+    migrator.add_many(#embed_dir("migrations"))
+    migrator.migrate() ! panic(E.message)
+    return db
+}
+
+test "inserts and scans user" {
+    let db = open_test_db()
+    defer db.close()
+
+    db.insert_into("users").values(.{ "name" => "Ada", "age" => 36 }).run() ! panic(E.message)
+    let user = db.one_to[User](
+        "SELECT id, name, age FROM users WHERE name = :name",
+        .{ "name" => "Ada" }
+    ) ! panic(E.message)
+    assert(isset(user) &amp;&amp; user.age == 36)
+}</code></pre>
+          </div>
+
+          <p>
+            To build a fake driver for dependency-free unit tests — or write a driver for another database engine —
+            implement <code>sql.Driver</code> and <code>sql.Rows</code> (plus optional <code>sql.ColumnarRows</code> for O(1) columnar scanning)
+            and pass your driver to <code>sql.Db.new(driver)</code>. See the complete <code>MemoryDriver</code> in
+            <a href="https://github.com/0xlorenz/valk-sql/blob/main/example/main.valk" target="_blank" rel="noopener"><code>example/main.valk</code></a>.
+          </p>
+
+          <div class="page-pager">
+            <a href="index.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Overview &amp; Drivers</span>
+            </a>
+            <a href="builder.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Query Builder &amp; Migrations</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

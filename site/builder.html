@@ -1,0 +1,531 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Query Builder &amp; Migrations — valk-sql</title>
+  <meta name="description" content="Fluent multi-dialect query builder, joins, CTEs, subqueries, set operations, row locking, upserts, embedded reversible migrations, and dialect portability in valk-sql." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">db</span>
+          <span>valk-sql</span>
+          <span class="brand-ver">v0.5.4</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html">Overview</a>
+        <a href="queries.html">Queries &amp; Mapping</a>
+        <a href="builder.html" class="active">Builder &amp; Migrations</a>
+        <a href="https://github.com/0xlorenz/valk-sql" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Overview</div>
+        <a href="index.html">Overview &amp; Install</a>
+        <a href="index.html#drivers">Supported Drivers</a>
+        <a href="index.html#end-to-end">End-to-End Example</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Queries &amp; Mapping</div>
+        <a href="queries.html#pools">Connections &amp; Pools</a>
+        <a href="queries.html#queries">Queries &amp; Named Params</a>
+        <a href="queries.html#mapping">Row Mapping &amp; Tags</a>
+        <a href="queries.html#transactions">Transactions &amp; Savepoints</a>
+        <a href="queries.html#fast-paths">Prepared &amp; Fast Paths</a>
+        <a href="queries.html#testing">Testing &amp; Custom Drivers</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Query Builder &amp; Migrations</div>
+        <a href="#select-where" class="active">Select, Where &amp; AND/OR</a>
+        <a href="#joins-ctes">Joins, CTEs &amp; Subqueries</a>
+        <a href="#set-locking">Set Ops &amp; Row Locking</a>
+        <a href="#pagination">Pagination &amp; Chunking</a>
+        <a href="#writes-upserts">Inserts, Updates &amp; Upserts</a>
+        <a href="#migrations">Embedded Migrations</a>
+        <a href="#dialects-errors">Dialects &amp; Errors</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">API Reference</div>
+        <a href="https://github.com/0xlorenz/valk-sql/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sql" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">QUERY BUILDER &amp; MIGRATIONS</div>
+          <h1>Composing Queries &amp; Evolving Schemas</h1>
+          <p>
+            Build portable SQL queries across SQLite, MySQL, and PostgreSQL — from nested <code>AND</code>/<code>OR</code> filters,
+            CTEs, and upserts to embedded reversible migrations with checksum verification and advisory locks.
+          </p>
+        </div>
+
+        <!-- 1. SELECT, WHERE & AND/OR -->
+        <section id="select-where" class="doc-section">
+          <div class="section-heading">
+            <h2>Select, Where &amp; Mixing AND/OR</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/conditions.valk" target="_blank" rel="noopener">src/conditions.valk ↗</a>
+          </div>
+          <p>
+            Every builder method returns the <code>Query</code> while keeping bound arguments separate from SQL text.
+            <code>where</code> accepts <code>(column, value)</code> or <code>(column, operator, value)</code> and translates
+            <code>null</code> to <code>IS NULL</code> and arrays to <code>IN (...)</code> automatically:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Filtering, operators, ordering &amp; limits</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let rows = db.select("users.name, count(posts.id) AS posts")
+    .distinct() // or .distinct_on("users.id") on Postgres
+    .add_select("users.email")
+    .from("users")
+    .left_join("posts", "posts.user_id = users.id")
+    .where("users.active", true)
+    .where("users.age", ">=", 18)              // =, !=, <>, <, >, <=, >=, like, not like, ilike, not ilike
+    .where("users.deleted_at", null)           // IS NULL (use "!=", null for IS NOT NULL)
+    .where("users.id", ids)                    // IN (...)
+    .where("users.team", "not in", teams)      // NOT IN (...)
+    .where_between("users.score", 10, 100)     // BETWEEN ? AND ?
+    .where_raw("lower(users.email) = :email", .{ "email" => email })
+    .group_by("users.id")
+    .having("count(posts.id)", ">", 2)
+    .order_by("posts DESC")
+    .limit(10)
+    .offset(0)
+    .all() ! panic(E.message)</code></pre>
+          </div>
+
+          <p>
+            When mixing <code>AND</code> and <code>OR</code>, wrap grouped clauses in <code>where_group</code> / <code>or_where_group</code>
+            (and nested <code>group</code> / <code>or_group</code>) so parentheses are explicit. <code>HAVING</code> offers the same
+            grouping via <code>having_group</code> and <code>or_having_group</code>. Call <code>clone()</code> to fork a base query safely:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Nested AND / OR groups &amp; cloning</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// WHERE ((role = ?) AND (active = ?)) OR ((role = ?) AND ((score > ?) OR (score IS NULL)))
+let base = db.select().from("users")
+    .where_group(fn(w: sql.Conditions) {
+        w.where("role", "admin")
+        w.where("active", true)
+    })
+    .or_where_group(fn(w: sql.Conditions) {
+        w.where("role", "owner")
+        w.group(fn(inner: sql.Conditions) {
+            inner.where("score", ">", 50)
+            inner.or_where_null("score")
+        })
+    })
+
+// Derive independent variants without mutating `base`
+let page1 = base.clone().order_by("id ASC").page(1, 20).all_to[User]() ! panic(E.message)
+let total = base.clone().count() ! panic(E.message)</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Identifier safety:</strong> Column names are emitted as given so qualified names like <code>users.id</code> work naturally.
+            Always quote dynamic or untrusted column names with <code>sql.quote_identifier(name, db.dialect)</code>. Unknown operators throw <code>.syntax</code>.
+          </div>
+        </section>
+
+        <!-- 2. JOINS, CTES & SUBQUERIES -->
+        <section id="joins-ctes" class="doc-section">
+          <div class="section-heading">
+            <h2>Joins, CTEs &amp; Subqueries</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/query.valk" target="_blank" rel="noopener">src/query.valk ↗</a>
+          </div>
+          <p>
+            Join tables using <code>join_on</code>, <code>inner_join</code>, <code>left_join</code>, <code>right_join</code>,
+            <code>full_join</code>, <code>cross_join</code>, or raw <code>join</code> — all accepting optional named parameters in their <code>ON</code> clause.
+            Compose CTEs (<code>with</code>, <code>with_raw</code>, <code>with_recursive</code>, <code>with_recursive_raw</code>),
+            derived tables (<code>from_subquery</code>), and subquery filters (<code>where_in_subquery</code>, <code>where_not_in_subquery</code>,
+            <code>where_exists</code>, <code>where_not_exists</code>) with bound values emitted in exact placeholder order across every level:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Parameterized joins, WITH CTEs &amp; subqueries</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Parameterized joins
+let feed = db.select("u.id, u.name, p.title")
+    .from("users u")
+    .inner_join("memberships m", "m.user_id = u.id AND m.org_id = :org", .{ "org" => org_id })
+    .left_join("posts p", "p.user_id = u.id AND p.published = :pub", .{ "pub" => true })
+    .order_by("u.id ASC")
+    .all() ! panic(E.message)
+
+// WITH CTE + NOT IN subquery + EXISTS subquery
+let active_orders = sql.Query.select("user_id, sum(total) AS spent")
+    .from("orders")
+    .where("status", "paid")
+    .group_by("user_id")
+
+let flagged_ids = sql.Query.select("user_id")
+    .from("flags")
+    .where("severity", ">=", 3)
+
+let vip = db.select("u.id, u.name, a.spent")
+    .with("active_orders", active_orders)
+    .from("users u")
+    .join_on("active_orders a", "a.user_id = u.id")
+    .where_not_in_subquery("u.id", flagged_ids)
+    .where_exists(
+        sql.Query.select("1").from("sessions s").where_raw("s.user_id = u.id")
+    )
+    .order_by("a.spent DESC")
+    .all() ! panic(E.message)
+
+// Derived table: FROM (...) AS sub
+let summary = db.select("sub.team, count(*) AS n")
+    .from_subquery(sql.Query.select("team").from("users").where("active", true), "sub")
+    .group_by("sub.team")
+    .all() ! panic(E.message)</code></pre>
+          </div>
+        </section>
+
+        <!-- 3. SET OPS & ROW LOCKING -->
+        <section id="set-locking" class="doc-section">
+          <div class="section-heading">
+            <h2>Set Operations &amp; Row Locking</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/query.valk" target="_blank" rel="noopener">src/query.valk ↗</a>
+          </div>
+          <p>
+            Combine <code>SELECT</code> queries with <code>union</code>, <code>union_all</code>, <code>intersect</code>, and <code>except</code>,
+            and lock rows for job queues or inventory updates using <code>for_update()</code>, <code>for_share()</code>,
+            <code>skip_locked()</code>, and <code>nowait()</code>:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>UNION and FOR UPDATE SKIP LOCKED</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Set operations
+let emails = db.select("email").from("users").where("active", true)
+    .union(sql.Query.select("email").from("subscribers").where("confirmed", true))
+    .order_by("email ASC")
+    .all() ! panic(E.message)
+
+// Queue worker claiming the next unlocked job (Postgres &amp; MySQL 8+)
+db.with_tx(fn(tx: sql.Tx) !sql.Error {
+    let job = tx.select("id, payload")
+        .from("jobs")
+        .where("status", "pending")
+        .order_by("id ASC")
+        .limit(1)
+        .for_update()
+        .skip_locked()
+        .one() !>
+    if isset(job) {
+        tx.update("jobs")
+            .set("status", "running")
+            .where("id", job.get("id") !? sql.Value.null())
+            .run() !>
+    }
+}) ! panic(E.message)</code></pre>
+          </div>
+        </section>
+
+        <!-- 4. PAGINATION & KEYSET CHUNKING -->
+        <section id="pagination" class="doc-section">
+          <div class="section-heading">
+            <h2>Pagination &amp; Keyset Chunking</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/chunk.valk" target="_blank" rel="noopener">src/chunk.valk ↗</a>
+          </div>
+          <p>
+            Use 1-indexed <code>page(number, per_page)</code>, <code>count()</code>, and fast <code>exists()</code> for UI pagination.
+            When walking large tables, use <code>chunk</code> (offset pages) or keyset <code>chunk_by_id</code> (which walks <code>id &gt; last_seen</code>
+            using your index and stays safe when rows are modified during the scan):
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Pagination, existence checks &amp; keyset chunk_by_id</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let q = db.select("id, email").from("users").where("active", true)
+let has_any = q.clone().exists() ! panic(E.message)
+let total = q.clone().count() ! panic(E.message)
+let page2 = q.order_by("id ASC").page(2, 20).all() ! panic(E.message) // LIMIT 20 OFFSET 20
+
+// Keyset walk: safe for writes between batches, avoids deep OFFSET scans
+db.select().from("users").chunk_by_id("id", 500, fn(rows: Array[Map[sql.Value]]) bool !sql.Error {
+    each rows as row {
+        db.exec("UPDATE users SET checked = 1 WHERE id = :id", .{
+            "id" => row.get("id") !? sql.Value.null()
+        }) !>
+    }
+    return true // return false to stop early
+}) ! panic(E.message)</code></pre>
+          </div>
+        </section>
+
+        <!-- 5. INSERTS, UPDATES, DELETES & UPSERTS -->
+        <section id="writes-upserts" class="doc-section">
+          <div class="section-heading">
+            <h2>Inserts, Updates, Deletes &amp; Upserts</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/query.valk" target="_blank" rel="noopener">src/query.valk ↗</a>
+          </div>
+          <p>
+            Compose single or bulk <code>INSERT</code>s (<code>values</code>, <code>values_many</code>, zero-map <code>values_rows</code>,
+            <code>insert_select</code>), <code>UPDATE</code>s (<code>set</code>, <code>set_many</code>, <code>set_expression</code>),
+            <code>DELETE</code>s, <code>returning(...)</code>, and portable upserts that emit dialect-appropriate SQL:
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Inserts, bulk writes, updates &amp; deletes</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">// Single insert with RETURNING (SQLite &amp; Postgres)
+let created_id = db.insert_into("users")
+    .values(.{ "name" => "Ada", "age" => 36 })
+    .returning("id")
+    .scalar[int]() ! panic(E.message)
+
+// Zero-map bulk insert
+db.insert_into("users")
+    .values_rows(Array[String]{ "name", "age" }, Array[Array[sql.Value]]{
+        Array[sql.Value]{ sql.Value.of("Grace"), sql.Value.of_int(42) },
+        Array[sql.Value]{ sql.Value.of("Linus"), sql.Value.of_int(30) }
+    })
+    .run() ! panic(E.message)
+
+// Update with SQL expression + delete
+db.update("users")
+    .set("active", false)
+    .set_expression("visits", "visits + :step", .{ "step" => 1 })
+    .where("id", 7)
+    .run() ! panic(E.message)
+
+db.delete_from("users").where("id", 7).run() ! panic(E.message)</code></pre>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Portable Upserts (ON CONFLICT / ON DUPLICATE KEY UPDATE)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">db.insert_into("counters")
+    .values(.{ "name" => "visits", "n" => 1 })
+    .on_conflict_update(.{ "name" }, .{ "n" })
+    .on_conflict_where("counters.n < :cap", .{ "cap" => 100 })
+    .run() ! panic(E.message)
+
+// SQLite &amp; Postgres:
+//   INSERT INTO counters (name, n) VALUES (?, ?)
+//   ON CONFLICT (name) DO UPDATE SET n = excluded.n WHERE counters.n < ?
+// MySQL:
+//   INSERT INTO counters (name, n) VALUES (?, ?)
+//   ON DUPLICATE KEY UPDATE n = VALUES(n)
+
+// Keep existing row on conflict (pass use_ignore: true for MySQL INSERT IGNORE)
+db.insert_into("tags")
+    .values(.{ "name" => "valk" })
+    .on_conflict_nothing(null, true)
+    .run() ! panic(E.message)</code></pre>
+          </div>
+        </section>
+
+        <!-- 6. EMBEDDED & REVERSIBLE MIGRATIONS -->
+        <section id="migrations" class="doc-section">
+          <div class="section-heading">
+            <h2>Embedded &amp; Reversible Migrations</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/migrate.valk" target="_blank" rel="noopener">src/migrate.valk ↗</a>
+          </div>
+          <p>
+            Embed your <code>migrations/</code> directory right into the compiled binary with <code>#embed_dir</code> — or load from disk via
+            <code>add_dir("migrations")</code>. <code>sql.Migrator</code> runs files sorted by name (e.g. <code>0001-users.sql</code>,
+            <code>0002-posts.sql</code>) and records versions, timestamps, and SHA-256 checksums in <code>schema_migrations</code>.
+          </p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Running, locking, verifying &amp; rolling back migrations</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let migrator = sql.Migrator.new(db)
+migrator.verify_checksums = true
+migrator.use_advisory_lock() // pg_advisory_lock on Postgres, GET_LOCK on MySQL, no-op on SQLite
+
+// Embed all .sql files at compile time
+migrator.add_many(#embed_dir("migrations"))
+
+// Non-transactional migration (e.g. Postgres CREATE INDEX CONCURRENTLY or SQLite PRAGMA)
+migrator.add_no_transaction("0003-idx.sql", "CREATE INDEX CONCURRENTLY idx_users_email ON users(email)")
+
+// Explicit reversible migration (paired .up.sql/.down.sql &amp; -- +migrate Up/Down sections also supported)
+migrator.add_reversible(
+    "0004-tags.sql",
+    "CREATE TABLE tags (id INTEGER PRIMARY KEY, name TEXT UNIQUE)",
+    "DROP TABLE tags"
+)
+
+let applied = migrator.migrate() ! panic("Migration failed: %{E.message}")
+each applied as name : println("applied " + name)
+
+// Inspect version state, verify checksums, or step up/down
+let pending = migrator.pending() ! panic(E.message)
+let statuses = migrator.status() ! panic(E.message)
+migrator.verify() ! panic("Checksum drift: %{E.message}")
+// migrator.migrate_up(1)
+// migrator.rollback(1)       // alias for migrate_down(1)
+// migrator.migrate_to("0002-posts.sql")</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Smart SQL splitting:</strong> Migration files split on <code>;</code> while respecting quoted strings,
+            SQL comments, Postgres <code>$$</code> dollar-quoted blocks, and <code>BEGIN ... END</code> trigger/procedure bodies.
+            Statements execute raw without <code>:name</code> expansion, and <code>migrator.with_lock(lock, unlock)</code> lets you plug in custom cluster locks.
+          </div>
+        </section>
+
+        <!-- 7. DIALECT PORTABILITY & ERROR DIAGNOSTICS -->
+        <section id="dialects-errors" class="doc-section">
+          <div class="section-heading">
+            <h2>Dialect Portability &amp; Error Diagnostics</h2>
+            <a class="source-link" href="https://github.com/0xlorenz/valk-sql/blob/main/src/error.valk" target="_blank" rel="noopener">src/error.valk ↗</a>
+          </div>
+          <p>
+            Pass <code>sql.Dialect.sqlite</code>, <code>sql.Dialect.mysql</code>, or <code>sql.Dialect.postgres</code> to
+            <code>query.to_sql</code>, <code>query.to_sql_args</code>, <code>sql.named</code>, and <code>sql.quote_identifier</code> —
+            or let <code>db.dialect</code> supply it automatically when running against a connection:
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Feature</th>
+                  <th>SQLite</th>
+                  <th>MySQL</th>
+                  <th>PostgreSQL</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr>
+                  <td>Placeholders</td>
+                  <td><code>?</code></td>
+                  <td><code>?</code></td>
+                  <td><code>$1, $2, ...</code></td>
+                </tr>
+                <tr>
+                  <td>Identifier Quoting</td>
+                  <td><code>"table"."col"</code></td>
+                  <td><code>`table`.`col`</code></td>
+                  <td><code>"table"."col"</code></td>
+                </tr>
+                <tr>
+                  <td>Upsert Update</td>
+                  <td><code>ON CONFLICT (...) DO UPDATE SET ...</code></td>
+                  <td><code>ON DUPLICATE KEY UPDATE ...</code></td>
+                  <td><code>ON CONFLICT (...) DO UPDATE SET ...</code></td>
+                </tr>
+                <tr>
+                  <td>Upsert Ignore</td>
+                  <td><code>ON CONFLICT DO NOTHING</code></td>
+                  <td><code>ON DUPLICATE KEY UPDATE</code> or <code>INSERT IGNORE</code></td>
+                  <td><code>ON CONFLICT DO NOTHING</code></td>
+                </tr>
+                <tr>
+                  <td>Inserted ID</td>
+                  <td><code>last_insert_id()</code> or <code>returning("id")</code></td>
+                  <td><code>last_insert_id()</code></td>
+                  <td><code>returning("id")</code></td>
+                </tr>
+                <tr>
+                  <td>Migration Lock</td>
+                  <td>No-op (single-writer file)</td>
+                  <td><code>GET_LOCK</code> / <code>RELEASE_LOCK</code></td>
+                  <td><code>pg_advisory_lock</code></td>
+                </tr>
+                <tr>
+                  <td>Booleans</td>
+                  <td><code>0</code> / <code>1</code> (auto-mapped to <code>bool</code>)</td>
+                  <td><code>0</code> / <code>1</code> (auto-mapped to <code>bool</code>)</td>
+                  <td>Native <code>bool</code></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Inspecting compiled SQL per dialect</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">let q = sql.Query.select("id, name")
+    .from("users")
+    .where("age", ">", 18)
+    .order_by("name")
+    .limit(10)
+
+println(q.to_sql(.sqlite))   // SELECT id, name FROM users WHERE age > ? ORDER BY name LIMIT 10
+println(q.to_sql(.postgres)) // SELECT id, name FROM users WHERE age > $1 ORDER BY name LIMIT 10
+println(sql.quote_identifier("public.users", .mysql))    // `public`.`users`
+println(sql.quote_identifier("public.users", .postgres)) // "public"."users"</code></pre>
+          </div>
+
+          <p>
+            Every fallible call throws <code>sql.Error</code>, a tagged union carrying <code>(message, driver_code, sql)</code>
+            across every driver. Inspect <code>E.message</code>, <code>E.driver_code</code> (such as SQLSTATE <code>23505</code>),
+            <code>E.sql</code>, and <code>E.to_string()</code>, or test <code>sql.is_retryable_error(E)</code> for transient lock/serialization conflicts:
+          </p>
+
+          <div class="table-wrap">
+            <table class="doc-table">
+              <thead>
+                <tr>
+                  <th>Error Variant</th>
+                  <th>Meaning</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr><td><code>.connect</code></td><td>The database could not be opened or reached</td></tr>
+                <tr><td><code>.syntax</code></td><td>Statement failed to prepare, unknown builder operator, or missing named parameter</td></tr>
+                <tr><td><code>.constraint</code></td><td>A <code>UNIQUE</code>, <code>NOT NULL</code>, <code>CHECK</code>, or foreign key constraint failed</td></tr>
+                <tr><td><code>.busy</code></td><td>Database was locked or contended beyond the busy timeout</td></tr>
+                <tr><td><code>.readonly</code></td><td>A write was attempted on a read-only database or transaction</td></tr>
+                <tr><td><code>.timeout</code></td><td>No connection became available from the pool before <code>wait_timeout_ms</code></td></tr>
+                <tr><td><code>.closed</code></td><td>The connection, transaction, or pool has already been closed</td></tr>
+                <tr><td><code>.error</code></td><td>Any other error reported by the underlying driver</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="page-pager">
+            <a href="queries.html" class="pager-link">
+              <span class="pager-dir">&larr; Previous</span>
+              <span class="pager-title">Queries, Mapping &amp; Transactions</span>
+            </a>
+            <a href="https://github.com/0xlorenz/valk-sql/blob/main/docs/api.md" class="pager-link next" target="_blank" rel="noopener">
+              <span class="pager-dir">Reference ↗</span>
+              <span class="pager-title">Full API Reference</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>

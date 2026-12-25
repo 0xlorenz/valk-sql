@@ -3,6 +3,7 @@
     'use', 'class', 'struct', 'enum', 'interface', 'alias', 'fn', 'static',
     'let', 'return', 'if', 'else', 'while', 'each', 'as', 'is', 'in',
     'break', 'continue', 'true', 'false', 'null', 'this', 'local', 'mut',
+    'global', 'throw', 'test',
     'get', 'value', 'panic', 'assert', 'isset', 'defer', 'void', 'bool',
     'uint', 'int', 'u8', 'u16', 'u32', 'u64', 'i8', 'i16', 'i32', 'i64', 'f32', 'f64'
   ]);
