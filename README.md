@@ -20,7 +20,7 @@ vman install github.com/0xlorenz/valk-sql
 
 ## Example
 
-```rust
+```v
 use sql
 use sqlite
 
