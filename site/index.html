@@ -1,0 +1,213 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>valk-sql — Documentation &amp; Guide</title>
+  <meta name="description" content="One unified SQL toolkit for Valk — connection pools, migrations, query builder, and typed row mapping across SQLite, MySQL, and Postgres." />
+  <link rel="stylesheet" href="assets/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="topbar-left">
+        <button class="menu-toggle" aria-label="Toggle sidebar">☰</button>
+        <a href="index.html" class="brand">
+          <span class="brand-mark">db</span>
+          <span>valk-sql</span>
+          <span class="brand-ver">v0.5.4</span>
+        </a>
+      </div>
+      <nav class="topbar-nav">
+        <a href="index.html" class="active">Overview</a>
+        <a href="tutorial.html">Guide</a>
+        <a href="gallery.html">Recipes</a>
+        <a href="https://github.com/0xlorenz/valk-sql" class="hide-xs" target="_blank" rel="noopener">GitHub ↗</a>
+      </nav>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar" aria-label="Documentation navigation">
+      <div class="nav-group">
+        <div class="nav-group-title">Start Here</div>
+        <a href="index.html" class="active">Overview &amp; Install</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Step-by-Step Guide</div>
+        <a href="tutorial.html#setup"><span class="step-n">0</span> Setup &amp; Drivers</a>
+        <a href="tutorial.html#pooling"><span class="step-n">1</span> Connecting &amp; Pooling</a>
+        <a href="tutorial.html#querying"><span class="step-n">2</span> Querying &amp; Values</a>
+        <a href="tutorial.html#mapping"><span class="step-n">3</span> Typed Row Mapping</a>
+        <a href="tutorial.html#transactions"><span class="step-n">4</span> Transactions &amp; Savepoints</a>
+        <a href="tutorial.html#migrations"><span class="step-n">5</span> Embedded Migrations</a>
+        <a href="tutorial.html#testing"><span class="step-n">6</span> Testing &amp; Drivers</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Query Builder &amp; Recipes</div>
+        <a href="gallery.html#select-where">Select, Where &amp; AND/OR</a>
+        <a href="gallery.html#joins">Joins</a>
+        <a href="gallery.html#ctes-subqueries">CTEs &amp; Subqueries</a>
+        <a href="gallery.html#set-locking">Set Ops &amp; Row Locking</a>
+        <a href="gallery.html#pagination">Pagination &amp; Streaming</a>
+        <a href="gallery.html#writes-upserts">Inserts, Updates &amp; Upserts</a>
+        <a href="gallery.html#fast-paths">Prepared &amp; Fast Paths</a>
+        <a href="gallery.html#errors">Errors &amp; Diagnostics</a>
+        <a href="gallery.html#dialects">Dialect Portability</a>
+      </div>
+      <div class="nav-group">
+        <div class="nav-group-title">Reference</div>
+        <a href="https://github.com/0xlorenz/valk-sql/blob/main/docs/api.md" target="_blank" rel="noopener">API Reference ↗</a>
+        <a href="https://github.com/0xlorenz/valk-sql" target="_blank" rel="noopener">GitHub Repo ↗</a>
+      </div>
+    </aside>
+
+    <main class="content">
+      <div class="prose">
+        <div class="doc-head">
+          <div class="doc-kicker">GETTING STARTED</div>
+          <h1>valk-sql</h1>
+          <p>
+            One unified SQL toolkit for <a href="https://valk-lang.dev" target="_blank" rel="noopener">Valk</a> —
+            connection pools, embedded migrations, a multi-dialect query builder, transactions with savepoints,
+            and typed row mapping across SQLite, MySQL, and Postgres.
+          </p>
+          <div class="btn-row">
+            <a href="tutorial.html" class="btn btn-primary">Start the Step-by-Step Guide &rarr;</a>
+            <a href="gallery.html" class="btn btn-secondary">Query Builder &amp; Recipes</a>
+          </div>
+        </div>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>1. Install &amp; Drivers</h2>
+          </div>
+          <p>Requires Valk <code>0.12.0</code> or newer. Install <code>valk-sql</code> together with the driver package for your database:</p>
+
+          <div class="cmd-row">
+            <span class="cmd-text"><span class="prompt">$</span>vman install github.com/0xlorenz/valk-sql</span>
+            <button type="button" class="copy-btn" data-copy="vman install github.com/0xlorenz/valk-sql">Copy</button>
+          </div>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>Pick a driver (SQLite, Postgres, or MySQL)</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code>vman install github.com/0xlorenz/valk-sqlite
+vman install github.com/0xlorenz/valk-postgres
+vman install github.com/0xlorenz/valk-mysql</code></pre>
+          </div>
+
+          <div class="note">
+            <strong>Write once, switch databases in one line:</strong> Only the call that opens your driver changes.
+            <code>valk-sql</code> handles dialect differences — placeholders (<code>?</code> vs <code>$1</code>),
+            identifier quoting, upserts, and pagination — while letting database-specific SQL through untouched.
+          </div>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>2. Read in Order</h2>
+          </div>
+          <p>Everything in these docs is organized into two focused sections — plus the generated API reference:</p>
+
+          <div class="path-list">
+            <a href="tutorial.html" class="path-item">
+              <div>
+                <h3>Part 1 — Step-by-Step Guide</h3>
+                <p>Go from zero to production in 7 steps: Setup &amp; Drivers, Connection Pooling, Named Queries &amp; Values, Typed Row Mapping, Transactions &amp; Savepoints, Embedded Migrations, and In-Memory Testing.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="gallery.html" class="path-item">
+              <div>
+                <h3>Part 2 — Query Builder &amp; Recipes</h3>
+                <p>Filterable cookbook covering nested AND/OR conditions, Joins, CTEs, Subqueries, Set Operations, Keyset Pagination, Upserts, Prepared &amp; Zero-Allocation Fast Paths, Error Variants, and Dialect Portability.</p>
+              </div>
+              <span class="path-arrow">&rarr;</span>
+            </a>
+
+            <a href="https://github.com/0xlorenz/valk-sql/blob/main/docs/api.md" class="path-item" target="_blank" rel="noopener">
+              <div>
+                <h3>Part 3 — Full API Reference</h3>
+                <p>Auto-generated signatures and doc comments for every class, struct, enum, union, and function in <code>valk-sql</code>.</p>
+              </div>
+              <span class="path-arrow">↗</span>
+            </a>
+          </div>
+        </section>
+
+        <section class="doc-section">
+          <div class="section-heading">
+            <h2>3. Quick Start</h2>
+          </div>
+          <p>Bind parameters safely by name, map rows straight into Valk classes, or chain fluent queries that compile for any dialect:</p>
+
+          <div class="code-block">
+            <div class="code-header">
+              <span>main.valk</span>
+              <button type="button" class="copy-btn">Copy</button>
+            </div>
+            <pre><code class="lang-valk">use sql
+use sqlite
+
+class User {
+    id: uint $tag(omitempty)
+    name: String
+    age: int
+}
+
+fn main() {
+    let db = sqlite.database(sqlite.open("app.db") ! panic(E.message))
+    defer db.close()
+
+    db.exec("CREATE TABLE IF NOT EXISTS users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)") ! panic(E.message)
+
+    // Named parameters are bound, never interpolated — works across SQLite, MySQL, and Postgres
+    db.exec("INSERT INTO users (name, age) VALUES (:name, :age)", .{
+        "name" => "Ada"
+        "age" => 36
+    }) ! panic(E.message)
+
+    // Stream rows straight into your class
+    let adults = db.all_to[User]("SELECT id, name, age FROM users WHERE age >= :min", .{
+        "min" => 18
+    }) ! panic(E.message)
+    each adults as user : println(user.name + " (" + user.age + ")")
+
+    // Or compose queries with the multi-dialect builder
+    let top = db.select("id, name, age")
+        .from("users")
+        .where("age", ">=", 18)
+        .order_by("age DESC")
+        .limit(10)
+        .all_to[User]() ! panic(E.message)
+
+    let total = db.scalar[int]("SELECT count(*) FROM users") ! panic(E.message)
+    println("total users: " + total + ", fetched: " + top.length)
+}</code></pre>
+          </div>
+
+          <ul class="simple-list">
+            <li><strong>Named placeholders everywhere</strong> — <code>:name</code> and <code>@name</code> with repeated names and automatic <code>IN (:ids)</code> array expansion.</li>
+            <li><strong>Zero-boilerplate row mapping</strong> — Stream directly into classes via <code>all_to[T]</code>, <code>one_to[T]</code>, <code>each_to[T]</code>, and <code>RowScanner[T]</code>.</li>
+            <li><strong>Safe transactions &amp; retries</strong> — Closure transactions, <code>defer tx.close()</code>, nested savepoints, isolation levels, and deadlock retries.</li>
+            <li><strong>Built-in migrations &amp; pools</strong> — Embed SQL migrations with <code>#embed_dir</code>, verify SHA-256 checksums, and share connections with O(1) FIFO pooling.</li>
+          </ul>
+
+          <div class="page-pager">
+            <a href="tutorial.html" class="pager-link next">
+              <span class="pager-dir">Next &rarr;</span>
+              <span class="pager-title">Step-by-Step Guide</span>
+            </a>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <script src="assets/app.js"></script>
+</body>
+</html>
